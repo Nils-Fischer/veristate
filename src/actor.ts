@@ -12,7 +12,11 @@ type EffectImpls<Eff> = {
 
 export interface ActorOptions<Eff> {
   effects: EffectImpls<Eff>;
-  /** Called when an effect throws. The effect then stays pending. Default: console.error. */
+  /**
+   * Called when an effect rejects or returns an undeclared result. The effect then stays
+   * pending. Errors of the step that handles a result are reported like uncaught errors.
+   * Default: console.error.
+   */
   onEffectError?: (error: Error, effect: PendingEffect) => void;
 }
 
@@ -95,7 +99,7 @@ export function createActor<S extends string, C, E, Eff>(
         try {
           next();
         } catch (error) {
-          report(error instanceof Error ? error : new Error(String(error)));
+          report(toError(error));
         }
       }
 
@@ -117,7 +121,7 @@ export function createActor<S extends string, C, E, Eff>(
       try {
         listener(published);
       } catch (error) {
-        report(error instanceof Error ? error : new Error(String(error)));
+        report(toError(error));
       }
     }
   }
@@ -125,13 +129,28 @@ export function createActor<S extends string, C, E, Eff>(
   function start(call: PendingEffect): void {
     Promise.resolve()
       .then(() => impls[call.name]!(call.args))
-      .then((outcome) => {
-        // Equal calls are interchangeable, so resolve the first match.
-        const index = snap.pending.findIndex((p) => sameCall(p, call));
+      .then(
+        (outcome) => {
+          if (!own(m.effects, call.name)?.results.includes(outcome)) {
+            onError(
+              new TypeError(
+                `Effect "${call.name}" returned "${outcome}", which it does not declare`,
+              ),
+              call,
+            );
 
-        if (index >= 0) process(() => commit(resolve(m, snap, index, outcome)));
-      })
-      .catch((error) => onError(error instanceof Error ? error : new Error(String(error)), call));
+            return;
+          }
+
+          // Equal calls are interchangeable, so resolve the first match.
+          const index = snap.pending.findIndex((p) => sameCall(p, call));
+
+          // A failing step (such as a DomainError) is not an effect error.
+          if (index >= 0) process(() => commit(resolve(m, snap, index, outcome)));
+        },
+        (error) => onError(toError(error), call),
+      )
+      .catch((error) => report(toError(error)));
   }
 
   return {
@@ -165,4 +184,15 @@ function report(error: Error): void {
   setTimeout(() => {
     throw error;
   });
+}
+
+/** Never throws, even for values whose String() conversion throws. */
+function toError<T>(error: T): Error {
+  if (error instanceof Error) return error;
+
+  try {
+    return new Error(String(error));
+  } catch {
+    return new Error("A non-Error value was thrown");
+  }
 }

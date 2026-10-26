@@ -132,10 +132,11 @@ function apply(m: Machine, snap: Snapshot, t: Transition, env: Env): StepResult 
     const params = own(m.effects, call.name)!.params;
     const args = dict<Value>();
 
-    for (const [name, expr] of Object.entries(call.args)) {
-      const value = evaluate(expr, env);
+    // Declaration order, not call-site order, so equal calls have equal snapshots.
+    for (const [name, type] of Object.entries(params)) {
+      const value = evaluate(own(call.args, name)!, env);
 
-      if (!inDomain(own(params, name)!, value)) {
+      if (!inDomain(type, value)) {
         throw new DomainError(
           `Effect "${call.name}": arg "${name}" = ${value} is outside its type`,
         );

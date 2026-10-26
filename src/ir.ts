@@ -86,6 +86,17 @@ export function dict<T>(): Record<string, T> {
   return Object.create(null) as Record<string, T>;
 }
 
+/** Freezes plain data and everything it contains. */
+export function deepFreeze<T>(value: T): T {
+  // Object(x) === x only for objects, so primitives return here.
+  if (Object(value) !== value) return value;
+
+  // SAFETY: the check above proves `value` is an object.
+  for (const child of Object.values(value as object)) deepFreeze(child);
+
+  return Object.freeze(value);
+}
+
 /** Own-property lookup, so keys such as "toString" do not hit Object.prototype. */
 export function own<T>(record: Record<string, T>, key: string): T | undefined {
   return Object.hasOwn(record, key) ? record[key] : undefined;

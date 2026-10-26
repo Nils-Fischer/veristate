@@ -71,11 +71,14 @@ export function validate(m: Machine): void {
 
           if (!def) throw new Error(`${where}: unknown effect "${call.name}"`);
 
-          const given = Object.keys(call.args).sort().join();
-          const wanted = Object.keys(def.params).sort().join();
+          const wanted = Object.keys(def.params);
 
-          if (given !== wanted) {
-            throw new Error(`${where}: effect "${call.name}" needs args {${wanted}}`);
+          const exact =
+            Object.keys(call.args).length === wanted.length &&
+            wanted.every((key) => Object.hasOwn(call.args, key));
+
+          if (!exact) {
+            throw new Error(`${where}: effect "${call.name}" needs args {${wanted.join()}}`);
           }
 
           for (const [arg, expr] of Object.entries(call.args)) {
@@ -103,8 +106,11 @@ function checkType(type: ValueType): void {
     case "bool":
       return;
     case "enum":
-      if (type.values.length === 0 || !type.values.every(isStr)) {
-        throw new Error(`enum type needs at least one string value`);
+      // for...of visits holes in sparse arrays; every() would skip them.
+      if (type.values.length === 0) throw new Error("enum type needs at least one value");
+
+      for (const v of type.values) {
+        if (!isStr(v)) throw new Error("enum values must all be strings");
       }
 
       return;
@@ -115,13 +121,14 @@ function checkType(type: ValueType): void {
         throw new Error(`int(${min}, ${max}): bounds must be 32-bit integers with min <= max`);
       }
 
-      if (
-        values &&
-        (values.length === 0 || !values.every((v) => isInt32(v) && v >= min && v <= max))
-      ) {
-        throw new Error(
-          `int(${min}, ${max}): explicit values must be a nonempty subset of the bounds`,
-        );
+      if (!values) return;
+
+      if (values.length === 0) throw new Error(`int(${min}, ${max}): explicit values are empty`);
+
+      for (const v of values) {
+        if (!isInt32(v) || v < min || v > max) {
+          throw new Error(`int(${min}, ${max}): explicit value ${v} is not in the bounds`);
+        }
       }
     }
   }

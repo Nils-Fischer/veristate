@@ -1,7 +1,7 @@
 // The user-facing DSL. Transition functions run once, at definition time, with symbolic
 // values. They return IR, not runtime values.
 
-import { INT_MAX, INT_MIN, TRUE, dict, own } from "./ir.ts";
+import { INT_MAX, INT_MIN, TRUE, deepFreeze, dict, own } from "./ir.ts";
 import type { BinaryOp, EffectCall, Expr, Machine, StateNode, Transition, Value } from "./ir.ts";
 import { validate } from "./validate.ts";
 
@@ -362,15 +362,18 @@ export function setup<
       effects[name] = { params: def.params, results: def.results };
     }
 
-    const ir: Machine = {
-      context,
-      events: eventTypes,
-      effects,
-      initial: config.initial,
-      states,
-      invariants,
-      maxPending: config.maxPending ?? 4,
-    };
+    // A deep copy, so later changes to the user's declarations cannot reach validated IR.
+    const ir: Machine = deepFreeze(
+      structuredClone({
+        context,
+        events: eventTypes,
+        effects,
+        initial: config.initial,
+        states,
+        invariants,
+        maxPending: config.maxPending ?? 4,
+      }),
+    );
 
     validate(ir);
 
