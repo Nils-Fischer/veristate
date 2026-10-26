@@ -41,7 +41,14 @@ export interface Machine {
   initial: string;
   states: Record<string, StateNode>;
   invariants: Record<string, Expr>;
+  /** Most effects that can be pending at once. More is a bound violation. */
+  maxPending: number;
 }
+
+/** TLC integers are 32-bit. Every int value and every intermediate result must fit. */
+export const INT_MIN = -(2 ** 31);
+
+export const INT_MAX = 2 ** 31 - 1;
 
 export const TRUE: Expr = { kind: "lit", value: true };
 
@@ -55,22 +62,44 @@ export function domain(type: ValueType): readonly Value[] {
     case "int": {
       if (type.values) return type.values;
       const out: number[] = [];
+
       for (let i = type.min; i <= type.max; i++) out.push(i);
+
       return out;
     }
   }
 }
 
+export const isBool = (v: Value): v is boolean => v === true || v === false;
+
+// Number.isInteger and String() do not coerce, so both checks are exact for Value.
+export const isInt = (v: Value): v is number => Number.isInteger(v);
+
+export const isStr = (v: Value): v is string => String(v) === v;
+
+/**
+ * An empty dictionary without a prototype. Writes of user keys such as "__proto__" then
+ * create own properties instead of changing the prototype.
+ */
+export function dict<T>(): Record<string, T> {
+  // SAFETY: an object without a prototype is a valid empty Record.
+  return Object.create(null) as Record<string, T>;
+}
+
+/** Own-property lookup, so keys such as "toString" do not hit Object.prototype. */
+export function own<T>(record: Record<string, T>, key: string): T | undefined {
+  return Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
 export function inDomain(type: ValueType, value: Value): boolean {
   switch (type.kind) {
     case "bool":
-      return typeof value === "boolean";
+      return isBool(value);
     case "enum":
-      return typeof value === "string" && type.values.includes(value);
+      return isStr(value) && type.values.includes(value);
     case "int":
       return (
-        typeof value === "number" &&
-        Number.isInteger(value) &&
+        isInt(value) &&
         value >= type.min &&
         value <= type.max &&
         (!type.values || type.values.includes(value))

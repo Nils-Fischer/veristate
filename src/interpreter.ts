@@ -1,35 +1,39 @@
 // Pure step semantics. The actor and the explorer both use these functions,
 // and the TLA+ emitter must encode the same rules.
 
+import { DomainError } from "./errors.ts";
 import { evaluate } from "./eval.ts";
-import { inDomain } from "./ir.ts";
+import type { Env } from "./eval.ts";
+import { dict, inDomain, own } from "./ir.ts";
 import type { Machine, Transition, Value } from "./ir.ts";
 
+export { DomainError };
+
 export interface PendingEffect {
-  name: string;
-  args: Record<string, Value>;
+  readonly name: string;
+  readonly args: Readonly<Record<string, Value>>;
 }
 
+/** Deeply frozen. Steps return new snapshots. */
 export interface Snapshot {
-  value: string;
-  context: Record<string, Value>;
+  readonly value: string;
+  readonly context: Readonly<Record<string, Value>>;
   /** Effects that ran but have not returned a result. A bag: order has no meaning. */
-  pending: PendingEffect[];
+  readonly pending: readonly PendingEffect[];
 }
 
 export interface StepResult {
-  snapshot: Snapshot;
+  readonly snapshot: Snapshot;
   /** Effects started by this step. */
-  effects: PendingEffect[];
+  readonly effects: readonly PendingEffect[];
 }
 
-/** A step put a value outside its declared type. The checker reports this as a violation. */
-export class DomainError extends Error {}
-
 export function initialSnapshot(m: Machine): Snapshot {
-  const context: Record<string, Value> = {};
+  const context = dict<Value>();
+
   for (const [name, { initial }] of Object.entries(m.context)) context[name] = initial;
-  return { value: m.initial, context, pending: [] };
+
+  return freeze(m.initial, context, []);
 }
 
 export function isResultEvent(m: Machine, type: string): boolean {
@@ -41,9 +45,21 @@ export function send(
   m: Machine,
   snap: Snapshot,
   type: string,
-  payload: Record<string, Value> = {},
+  payload: Readonly<Record<string, Value>> = {},
 ): StepResult | null {
-  const params = m.events[type];
+  checkEvent(m, type, payload);
+
+  return deliver(m, snap, type, payload);
+}
+
+/** Throws a TypeError unless `type` is an external event and `payload` fits its params. */
+export function checkEvent(
+  m: Machine,
+  type: string,
+  payload: Readonly<Record<string, Value>>,
+): void {
+  const params = own(m.events, type);
+
   if (!params) {
     throw new TypeError(
       isResultEvent(m, type)
@@ -51,25 +67,32 @@ export function send(
         : `Unknown event "${type}"`,
     );
   }
-  for (const [name, type_] of Object.entries(params)) {
-    if (!inDomain(type_, payload[name]!)) {
-      throw new TypeError(
-        `Event "${type}": payload "${name}" = ${payload[name]} is not in its type`,
-      );
+
+  for (const [name, paramType] of Object.entries(params)) {
+    const value = own(payload, name);
+
+    if (value === undefined || !inDomain(paramType, value)) {
+      throw new TypeError(`Event "${type}": payload "${name}" = ${value} is not in its type`);
     }
   }
-  return deliver(m, snap, type, payload);
 }
 
 /** Remove pending effect `index` and handle its `result` event. The removal happens even if no transition is enabled. */
 export function resolve(m: Machine, snap: Snapshot, index: number, result: string): StepResult {
   const call = snap.pending[index];
+
   if (!call) throw new RangeError(`No pending effect at index ${index}`);
-  if (!m.effects[call.name]!.results.includes(result)) {
+
+  if (!own(m.effects, call.name)?.results.includes(result)) {
     throw new TypeError(`Effect "${call.name}" cannot return "${result}"`);
   }
-  const pending = snap.pending.filter((_, i) => i !== index);
-  const rest = { ...snap, pending };
+
+  const rest = freeze(
+    snap.value,
+    snap.context,
+    snap.pending.filter((_, i) => i !== index),
+  );
+
   return deliver(m, rest, result, {}) ?? { snapshot: rest, effects: [] };
 }
 
@@ -77,46 +100,83 @@ function deliver(
   m: Machine,
   snap: Snapshot,
   type: string,
-  params: Record<string, Value>,
+  params: Readonly<Record<string, Value>>,
 ): StepResult | null {
-  const node = m.states[snap.value]!;
-  const env = { state: snap.value, ctx: snap.context, params };
-  const t = node.on[type]?.find((t) => evaluate(t.guard, env) === true);
+  const node = own(m.states, snap.value);
+
+  if (!node) throw new TypeError(`Unknown state "${snap.value}"`);
+
+  const env: Env = { state: snap.value, ctx: snap.context, params };
+  const t = own(node.on, type)?.find((t) => evaluate(t.guard, env) === true);
+
   return t ? apply(m, snap, t, env) : null;
 }
 
-function apply(
-  m: Machine,
-  snap: Snapshot,
-  t: Transition,
-  env: Parameters<typeof evaluate>[1],
-): StepResult {
+function apply(m: Machine, snap: Snapshot, t: Transition, env: Env): StepResult {
   // All updates read the old context.
-  const context = { ...snap.context };
+  const context = Object.assign(dict<Value>(), snap.context);
+
   for (const [name, expr] of Object.entries(t.updates)) {
     const value = evaluate(expr, env);
-    if (!inDomain(m.context[name]!.type, value)) {
+
+    if (!inDomain(own(m.context, name)!.type, value)) {
       throw new DomainError(
         `Context "${name}" = ${value} is outside its type (in state "${snap.value}")`,
       );
     }
+
     context[name] = value;
   }
-  const effects: PendingEffect[] = t.effects.map((call) => {
-    const args: Record<string, Value> = {};
+
+  const effects = t.effects.map((call): PendingEffect => {
+    const params = own(m.effects, call.name)!.params;
+    const args = dict<Value>();
+
     for (const [name, expr] of Object.entries(call.args)) {
       const value = evaluate(expr, env);
-      if (!inDomain(m.effects[call.name]!.params[name]!, value)) {
+
+      if (!inDomain(own(params, name)!, value)) {
         throw new DomainError(
           `Effect "${call.name}": arg "${name}" = ${value} is outside its type`,
         );
       }
+
       args[name] = value;
     }
-    return { name: call.name, args };
+
+    return Object.freeze({ name: call.name, args: plain(args) });
   });
+
+  const pending = [...snap.pending, ...effects];
+
+  if (pending.length > m.maxPending) {
+    throw new DomainError(
+      `${pending.length} pending effects exceed maxPending = ${m.maxPending} (in state "${snap.value}")`,
+    );
+  }
+
   return {
-    snapshot: { value: t.target ?? snap.value, context, pending: [...snap.pending, ...effects] },
-    effects,
+    snapshot: freeze(t.target ?? snap.value, context, pending),
+    effects: Object.freeze(effects),
   };
+}
+
+function freeze(
+  value: string,
+  context: Readonly<Record<string, Value>>,
+  pending: readonly PendingEffect[],
+): Snapshot {
+  return Object.freeze({
+    value,
+    context: plain(context),
+    pending: Object.freeze([...pending]),
+  });
+}
+
+/**
+ * A frozen copy with Object.prototype, for snapshots that users see. Object.fromEntries
+ * defines "__proto__" as an own property, so such keys stay safe.
+ */
+function plain(record: Readonly<Record<string, Value>>): Readonly<Record<string, Value>> {
+  return Object.freeze(Object.fromEntries(Object.entries(record)));
 }

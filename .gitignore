@@ -7,3 +7,7 @@ dist
 .env
 .env.*
 !.env.example
+
+# Vendored anti-slop Oxlint plugin (local only)
+tools/oxlint/anti-slop/
+vite.config.local.ts

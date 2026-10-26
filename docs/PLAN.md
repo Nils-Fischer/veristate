@@ -55,20 +55,20 @@ Effect implementations must return a Promise: TS 7 widens literal results in `R 
 
 ## Decisions (defaults; change if needed)
 
-| Topic                | Decision                                                       | Reason                                                                                                                         |
-| -------------------- | -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| Branching            | Array of guarded transitions, first match wins                 | Same as XState; maps to TLA+ as guard_i ∧ ¬guard_1..i-1                                                                        |
-| Effect results       | Declared on the effect                                         | The model then knows which events the environment can send back                                                                |
-| Result events        | Only the environment sends them, by resolving a pending effect | Stops impossible traces such as `CHARGED` without `charge`                                                                     |
-| Hierarchy / parallel | Not in MVP                                                     | Later: flatten to the same IR                                                                                                  |
-| Backend              | Emit TLA+ directly, run TLC                                    | Users never read the spec. TLC gives exhaustive checks, liveness, and `-dump dot` for graph equivalence. Quint/Apalache later. |
-| Int overflow         | Assignment outside `min..max` is a verification error          | Same as a TLA+ `TypeOK` invariant                                                                                              |
-| Ignored events       | No state change, no graph edge                                 | Same as XState                                                                                                                 |
-| Deadlock             | A non-final state with no enabled event and no pending effect  |                                                                                                                                |
+| Topic                | Decision                                                                                                                            | Reason                                                                                                                         |
+| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| Branching            | Array of guarded transitions, first match wins                                                                                      | Same as XState; maps to TLA+ as guard_i ∧ ¬guard_1..i-1                                                                        |
+| Effect results       | Declared on the effect                                                                                                              | The model then knows which events the environment can send back                                                                |
+| Result events        | Only the environment sends them, by resolving a pending effect                                                                      | Stops impossible traces such as `CHARGED` without `charge`                                                                     |
+| Hierarchy / parallel | Not in MVP                                                                                                                          | Later: flatten to the same IR                                                                                                  |
+| Backend              | Emit TLA+ directly, run TLC                                                                                                         | Users never read the spec. TLC gives exhaustive checks, liveness, and `-dump dot` for graph equivalence. Quint/Apalache later. |
+| Int overflow         | Assignment outside `min..max` is a verification error. All ints and intermediate results are 32-bit, like TLC; overflow is an error | Same as a TLA+ `TypeOK` invariant                                                                                              |
+| Ignored events       | No state change, no graph edge                                                                                                      | Same as XState                                                                                                                 |
+| Deadlock             | A non-final state with no enabled event and no pending effect                                                                       |                                                                                                                                |
 
 ## Semantics (identical in interpreter and TLA+)
 
-State = `{ value, ctx, pending }`. `pending` is a bounded bag of effect calls (`maxPending` per proof tier; overflow is an error).
+State = `{ value, ctx, pending }`. `pending` is a bounded bag of effect calls (`maxPending` on the machine, default 4; overflow is a `DomainError`, in the runtime and the checker alike). Snapshots are deeply frozen.
 
 Next-state relation is the union of:
 
@@ -127,13 +127,15 @@ type Machine = {
 
 ## Milestones
 
-| #   | Work                               | Done when                                                                                    |
-| --- | ---------------------------------- | -------------------------------------------------------------------------------------------- |
-| M1  | IR, DSL, types, interpreter, actor | Checkout example runs; misuse fails `tsc` (`@ts-expect-error` file)                          |
-| M2  | Explorer                           | Finds all planted bugs, with shortest traces                                                 |
-| M3  | TLA+ emitter + TLC                 | TLC reports the same violations as M2                                                        |
-| M4  | Graph equivalence                  | Graphs are identical for all examples; a planted emitter bug is caught                       |
-| M5  | Later                              | Liveness + fairness, nested/parallel states, Quint/Apalache, TS-subset front end, React hook |
+| #   | Work                               | Done when                                                                                                                                                                |
+| --- | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| M1  | IR, DSL, types, interpreter, actor | Checkout example runs; misuse fails `tsc` (`@ts-expect-error` file)                                                                                                      |
+| M2  | Explorer                           | Finds all planted bugs, with shortest traces                                                                                                                             |
+| M3  | TLA+ emitter + TLC                 | TLC reports the same violations as M2                                                                                                                                    |
+| M4  | Graph equivalence                  | Graphs are identical for all examples; a planted emitter bug is caught                                                                                                   |
+| M5  | Later                              | Liveness + fairness, nested/parallel states, Quint/Apalache, TS-subset front end, React hook                                                                             |
+| M5a | Result payloads                    | Result events carry a payload with a finite type, e.g. `results: { CHARGED: { total: int(0, 100) } }`. The checker tries every value.                                    |
+| M5b | `opaque()` escape hatch            | `set({ risk: opaque(int(0, 3), (ctx) => scoreRisk(ctx)) })`: the runtime runs the function; the checker tries every value of the type. Sound, but can give false alarms. |
 
 ## Tests
 
@@ -146,9 +148,10 @@ TS with Vite+ (`vp`, `vp test`). TLC needs Java 17+ and `tla2tools.jar`.
 
 ## Known gaps (after M1)
 
-| Gap | Effect | Possible fix |
-|---|---|---|
-| `if (ctx.authorized)` / `ctx.ok && x` compile | Objects are always truthy, so the true branch is always taken, silently. `+`, `<` etc. are caught by types and at runtime. | Lint rule: no symbolic values in `if`, `&&`, `\|\|`, `?:` |
-| Bad target / unknown event errors land on the event key (`GO:`), not on `goto("nope")` | Message is still clear: `Tx<"nope"> is not assignable to Handler<"a">` | Pass state names into handlers, or a custom error type |
-| An effect that throws stays pending forever | The model assumes every effect returns a declared result, so runtime and model differ | Require an error result (e.g. `onError: "DECLINED"`), or make `results` include a failure event by default |
-| Effects must return a Promise | `R \| Promise<R>` widens literals in TS 7 async functions | Recheck in later TS versions |
+| Gap                                                                                    | Effect                                                                                                                     | Possible fix                                                                                               |
+| -------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `if (ctx.authorized)` / `ctx.ok && x` compile                                          | Objects are always truthy, so the true branch is always taken, silently. `+`, `<` etc. are caught by types and at runtime. | Lint rule: no symbolic values in `if`, `&&`, `\|\|`, `?:`                                                  |
+| Bad target / unknown event errors land on the event key (`GO:`), not on `goto("nope")` | Message is still clear: `Tx<"nope"> is not assignable to Handler<"a">`                                                     | Pass state names into handlers, or a custom error type                                                     |
+| An effect that throws stays pending forever                                            | The model assumes every effect returns a declared result, so runtime and model differ                                      | Require an error result (e.g. `onError: "DECLINED"`), or make `results` include a failure event by default |
+| Effects must return a Promise                                                          | `R \| Promise<R>` widens literals in TS 7 async functions                                                                  | Recheck in later TS versions                                                                               |
+| `run(name, args)` with a union of effect names                                         | `args` is not tied to the chosen name; a mismatch throws at `machine()` time, not at compile time                          | Accept a union of correlated `[name, args]` tuples                                                         |

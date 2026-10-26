@@ -4,10 +4,12 @@ import { createActor } from "../src/index.ts";
 
 test("pays after auth when the bank accepts", async () => {
   const charged: number[] = [];
+
   const actor = createActor(checkout, {
     effects: {
       charge: async ({ amount }) => {
         charged.push(amount);
+
         return "CHARGED";
       },
     },
@@ -29,10 +31,12 @@ test("pays after auth when the bank accepts", async () => {
 test("stops retrying after three declines", async () => {
   const actor = createActor(checkout, { effects: { charge: async () => "DECLINED" } });
   actor.send({ type: "AUTH" });
+
   for (let i = 1; i <= 4; i++) {
     actor.send({ type: "PAY", amount: 0 });
     await vi.waitFor(() => expect(actor.getSnapshot().value).toBe("cart"));
   }
+
   expect(actor.getSnapshot().context.attempts).toBe(3);
 });
 

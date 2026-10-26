@@ -1,4 +1,11 @@
+import { existsSync } from "node:fs";
 import { defineConfig } from "vite-plus";
+
+const localConfig = new URL("./vite.config.local.ts", import.meta.url);
+
+const local = existsSync(localConfig)
+  ? (await import(localConfig.href)).default
+  : { ignorePatterns: [], jsPlugins: [], rules: {} };
 
 export default defineConfig({
   pack: {
@@ -18,6 +25,11 @@ export default defineConfig({
       typeAware: true,
       typeCheck: true,
     },
+    ignorePatterns: [...local.ignorePatterns],
+    jsPlugins: local.jsPlugins,
+    rules: local.rules,
   },
-  fmt: {},
+  fmt: {
+    ignorePatterns: [...local.ignorePatterns],
+  },
 });

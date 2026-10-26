@@ -5,6 +5,7 @@
     "": {
       "name": "veristate",
       "devDependencies": {
+        "@oxlint/plugins": "1.89.0",
         "@types/node": "^26.6.5",
         "bumpp": "^12.3.0",
         "typescript": "^7.0.2",
