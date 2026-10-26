@@ -143,3 +143,12 @@ No snapshot tests of the emitted TLA+.
 ## Tooling
 
 TS with Vite+ (`vp`, `vp test`). TLC needs Java 17+ and `tla2tools.jar`.
+
+## Known gaps (after M1)
+
+| Gap | Effect | Possible fix |
+|---|---|---|
+| `if (ctx.authorized)` / `ctx.ok && x` compile | Objects are always truthy, so the true branch is always taken, silently. `+`, `<` etc. are caught by types and at runtime. | Lint rule: no symbolic values in `if`, `&&`, `\|\|`, `?:` |
+| Bad target / unknown event errors land on the event key (`GO:`), not on `goto("nope")` | Message is still clear: `Tx<"nope"> is not assignable to Handler<"a">` | Pass state names into handlers, or a custom error type |
+| An effect that throws stays pending forever | The model assumes every effect returns a declared result, so runtime and model differ | Require an error result (e.g. `onError: "DECLINED"`), or make `results` include a failure event by default |
+| Effects must return a Promise | `R \| Promise<R>` widens literals in TS 7 async functions | Recheck in later TS versions |
