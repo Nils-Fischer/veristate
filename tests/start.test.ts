@@ -1,0 +1,273 @@
+import { expect, test, vi } from "vite-plus/test";
+import { int, machine, type RunTools, text } from "../src/index.ts";
+
+interface Reply {
+  ok: boolean;
+  id: string;
+}
+
+type Charge = (amount: number, tools: RunTools) => Promise<Reply>;
+
+const amount = int(1, 100);
+
+/** A small shop. `charge` stands for the outside world. */
+const shop = (charge: Charge, timeout?: number) =>
+  machine({
+    events: { PAY: { amount }, CANCEL: {} },
+    initial: { state: "cart", tries: 0 },
+    states: {
+      cart: {
+        data: { tries: int(0, 5) },
+        on: {
+          PAY: (cart, { amount }, to) => {
+            cart.tries += 1;
+
+            return to.paying({ amount });
+          },
+        },
+      },
+      paying: {
+        data: { tries: int(0, 5), amount },
+        run: {
+          to: ["paid", "cart"],
+          ...(timeout === undefined ? undefined : { timeout }),
+          call: async ({ amount }, to, tools) => {
+            const reply = await charge(amount, tools);
+
+            return reply.ok ? to.paid({ receipt: reply.id }) : to.cart();
+          },
+          onError: "unconfirmed",
+        },
+        on: { CANCEL: "cart" },
+      },
+      unconfirmed: { data: { tries: int(0, 5) } },
+      paid: { data: { receipt: text() } },
+    },
+  });
+
+/** Starts the shop and records the states and errors. */
+const open = (charge: Charge, timeout?: number) => {
+  const states: string[] = [];
+  const errors: string[] = [];
+
+  const running = shop(charge, timeout).start({
+    onFailure: (error) => void errors.push(error.message),
+  });
+
+  running.subscribe((s) => void states.push(s.state));
+
+  return { running, states, errors };
+};
+
+test("runs call and carries its data into the next state", async () => {
+  const { running, states } = open(async (amount) => ({ ok: true, id: `r${amount}` }));
+
+  running.send("PAY", { amount: 5 });
+  expect(running.current).toEqual({ state: "paying", tries: 1, amount: 5 });
+  await vi.waitFor(() => expect(running.current).toEqual({ state: "paid", receipt: "r5" }));
+  expect(states).toEqual(["paying", "paid"]);
+});
+
+test("goes to onError if call throws, returns wrong data, or takes too long", async () => {
+  const thrown = open(() => Promise.reject(new Error("offline")));
+  // The bank breaks its own contract: the id is a number.
+  const wrong = open(async () => JSON.parse('{ "ok": true, "id": 7 }'));
+  const slow = open(() => new Promise(() => {}), 20);
+
+  for (const { running } of [thrown, wrong, slow]) running.send("PAY", { amount: 5 });
+
+  for (const { running } of [thrown, wrong, slow]) {
+    await vi.waitFor(() => expect(running.current).toEqual({ state: "unconfirmed", tries: 1 }));
+  }
+
+  expect(thrown.errors).toEqual(["offline"]);
+  expect(wrong.errors).toEqual(["paid.receipt = 7 is outside its type"]);
+  expect(slow.errors).toEqual(["paying: call took longer than 20 ms"]);
+});
+
+test("cleans up with the local data of call, before onError", async () => {
+  const log: string[] = [];
+
+  const { running, states } = open(async (amount, { undo }) => {
+    const hold = `hold-${amount}`;
+    undo(async () => {
+      await Promise.resolve();
+      log.push(`release ${hold} in ${running.current.state}`);
+    });
+    undo(() => void log.push("close connection"));
+    throw new Error("offline");
+  });
+
+  running.send("PAY", { amount: 5 });
+  await vi.waitFor(() => expect(states).toEqual(["paying", "unconfirmed"]));
+  expect(log).toEqual(["close connection", "release hold-5 in paying"]);
+});
+
+test("runs one cleanup at a time, and does not wait forever for one that hangs", async () => {
+  const log: string[] = [];
+
+  const { running, errors } = open((_, { undo }) => {
+    undo(() => void log.push("last"));
+    undo(async () => {
+      log.push("slow starts");
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      log.push("slow ends");
+    });
+    undo(() => new Promise(() => {}));
+
+    return Promise.reject(new Error("offline"));
+  }, 200);
+
+  running.send("PAY", { amount: 5 });
+  await vi.waitFor(() => expect(log).toContain("slow starts"), { interval: 1 });
+  running.send("CANCEL");
+  await vi.waitFor(() => expect(log).toEqual(["slow starts", "slow ends", "last"]));
+  expect(errors).toEqual(["offline", "paying: cleanup took longer than 200 ms"]);
+});
+
+test("refunds a charge that succeeds after CANCEL, and keeps one that led to paid", async () => {
+  const refunds: string[] = [];
+  const replies: (() => void)[] = [];
+
+  const charge: Charge = async (_, { undo }) => {
+    await new Promise<void>((resolve) => replies.push(resolve));
+    undo(() => void refunds.push("refund"));
+
+    return { ok: true, id: "r" };
+  };
+
+  const { running } = open(charge);
+
+  running.send("PAY", { amount: 5 });
+  await vi.waitFor(() => expect(replies).toHaveLength(1));
+  running.send("CANCEL");
+  replies[0]?.();
+  await vi.waitFor(() => expect(refunds).toEqual(["refund"]));
+  expect(running.current).toEqual({ state: "cart", tries: 1 });
+
+  running.send("PAY", { amount: 5 });
+  await vi.waitFor(() => expect(replies).toHaveLength(2));
+  replies[1]?.();
+  await vi.waitFor(() => expect(running.current.state).toBe("paid"));
+  expect(refunds).toEqual(["refund"]);
+});
+
+test("does not start call if the state is left in the same tick", async () => {
+  const charge = vi.fn<Charge>(async () => ({ ok: true, id: "r" }));
+  const { running } = open(charge);
+
+  running.send("PAY", { amount: 5 });
+  running.send("CANCEL");
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  expect(charge).not.toHaveBeenCalled();
+});
+
+test("enters the same state again to retry, with updated data", async () => {
+  let calls = 0;
+
+  const loader = machine({
+    events: {},
+    initial: { state: "loading", tries: 0 },
+    states: {
+      loading: {
+        data: { tries: int(0, 3) },
+        run: {
+          to: ["ready"],
+          call: async (_, to) => {
+            calls += 1;
+
+            if (calls < 3) throw new Error("offline");
+
+            return to.ready();
+          },
+          onError: (loading, to) => {
+            loading.tries += 1;
+
+            return to.loading();
+          },
+        },
+      },
+      ready: { data: { tries: int(0, 3) } },
+    },
+  });
+
+  const running = loader.start({ onFailure: () => {} });
+
+  await vi.waitFor(() => expect(running.current).toEqual({ state: "ready", tries: 2 }));
+});
+
+test("keeps data that an event changes while call runs", async () => {
+  let reply = () => {};
+
+  const upload = machine({
+    events: { RENAME: { name: text() } },
+    initial: { state: "sending", name: "old" },
+    states: {
+      sending: {
+        data: { name: text() },
+        run: {
+          to: ["sent"],
+          onError: "sending",
+          call: async (_, to) => {
+            await new Promise<void>((resolve) => (reply = resolve));
+
+            return to.sent(new Response(null, { status: 201 }));
+          },
+        },
+        on: {
+          RENAME: (sending, { name }) => {
+            sending.name = name;
+          },
+        },
+      },
+      sent: { data: { name: text(), status: int(100, 599) } },
+    },
+  });
+
+  const running = upload.start();
+
+  await Promise.resolve();
+  running.send("RENAME", { name: "new" });
+  reply();
+  await vi.waitFor(() => {
+    expect(running.current).toEqual({ state: "sent", name: "new", status: 201 });
+  });
+});
+
+test("rejects events outside their type and leaves the state unchanged", () => {
+  const { running } = open(async () => ({ ok: true, id: "r" }));
+
+  expect(() => running.send("PAY", { amount: 101 })).toThrow(
+    "PAY.amount = 101 is outside its type",
+  );
+  expect(running.current).toEqual({ state: "cart", tries: 0 });
+});
+
+test("shows every listener the same order, even if one of them sends", () => {
+  const { running, states } = open(async () => ({ ok: true, id: "r" }));
+  const second: string[] = [];
+
+  running.subscribe((s) => {
+    if (s.state === "paying") running.send("CANCEL");
+  });
+  running.subscribe((s) => void second.push(s.state));
+  running.send("PAY", { amount: 5 });
+  expect(states).toEqual(["paying", "cart"]);
+  expect(second).toEqual(["paying", "cart"]);
+});
+
+test("stop aborts the work and undoes it", async () => {
+  const log: string[] = [];
+
+  const { running } = open((_, { signal, undo }) => {
+    undo(() => void log.push("undone"));
+
+    return new Promise(() => signal.addEventListener("abort", () => log.push("aborted")));
+  });
+
+  running.send("PAY", { amount: 5 });
+  await Promise.resolve();
+  await Promise.resolve();
+  running.stop();
+  await vi.waitFor(() => expect(log).toEqual(["aborted", "undone"]));
+});

@@ -1,13 +1,13 @@
-export { bool, effect, enumOf, int, oneOf, setup } from "./dsl.ts";
+export { bool, int, oneOf, text } from "./fields.ts";
 
-export type { BoolExpr, EnumExpr, IntExpr, StateExpr, Tx, ValueOf, VeriMachine } from "./dsl.ts";
+export type { DataOf, Field, Fields, ValueOf } from "./fields.ts";
 
-export { createActor } from "./actor.ts";
+export { machine } from "./machine.ts";
 
-export type { Actor, ActorOptions, ActorSnapshot, EventOf } from "./actor.ts";
+export type { Machine, Running, RunTools, SnapshotOf, To } from "./machine.ts";
 
-export { DomainError, initialSnapshot, resolve, send } from "./interpreter.ts";
+export type { StartOptions } from "./start.ts";
 
-export type { PendingEffect, Snapshot, StepResult } from "./interpreter.ts";
+export { check } from "./check.ts";
 
-export type * from "./ir.ts";
+export type { CheckOptions, CheckResult } from "./check.ts";
