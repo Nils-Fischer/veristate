@@ -1,7 +1,7 @@
 // What one step does. The runtime and the checker both use these functions, so they cannot
 // disagree about a transition.
 
-import { carries, type Field, type Fields, fits, type Value } from "./fields.ts";
+import { type Fields, fits, type Value } from "./fields.ts";
 
 export type Data = Record<string, Value>;
 
@@ -26,14 +26,14 @@ function isExit(value: Exit | void): value is Exit {
 type ToMap = Readonly<Record<string, (data?: Readonly<Data>) => Exit>>;
 
 export interface RunNode {
-  readonly to: readonly string[];
+  readonly result?: Fields;
+  readonly onSuccess: string | ((data: Data, result: Data, to: ToMap) => Exit);
   readonly onError: string | ((data: Data, to: ToMap) => Exit);
   readonly timeout?: number;
   readonly call: (
     data: Readonly<Data>,
-    to: ToMap,
     tools: { signal: AbortSignal; undo: (cleanup: () => Promise<void> | void) => void },
-  ) => Promise<Exit>;
+  ) => Promise<Readonly<Data>>;
 }
 
 export interface StateNode {
@@ -60,7 +60,7 @@ export type View = Readonly<Data> & { readonly state: string };
 
 export interface Snapshot {
   readonly view: View;
-  /** True while the state's `call` has not decided. */
+  /** True while the state's `call` has not ended. */
   readonly running: boolean;
   /** False if the step stayed in the state and only changed data. */
   readonly entered: boolean;
@@ -114,66 +114,55 @@ export function readEvent(def: Definition, type: string, payload: Readonly<Data>
   return read(fields, (key) => payload[key], type);
 }
 
-/** Fields that `call` must add to go from `state` to `target`. */
-export function missing(def: Definition, state: string, target: string): [string, Field][] {
-  const from = nodeOf(def, state).data;
+/** Checks what `call` returned. It is outside code, so the result can be anything. */
+export function readResult(def: Definition, state: string, result: Readonly<Data>): Data {
+  // `Object` turns null and undefined into {}, so the error names the missing field.
+  const source = Object(result);
 
-  return Object.entries(nodeOf(def, target).data).filter(
-    ([key, field]) => !carries(Object.hasOwn(from, key) ? from[key] : undefined, field),
-  );
+  return read(nodeOf(def, state).run?.result ?? {}, (key) => source[key], `${state}.result`);
 }
 
-/** Applies what `call` returned. Throws if it does not conform to the machine. */
-export function settle(def: Definition, snap: Snapshot, exit: Exit): Snapshot {
-  const { state } = snap.view;
-  const { run } = nodeOf(def, state);
+/** Applies `onSuccess`. */
+export function succeed(def: Definition, snap: Snapshot, result: Data): Snapshot {
+  const { onSuccess } = runOf(def, snap);
 
-  // `call` is outside code: its result can be anything, whatever its type says.
-  if (!isExit(exit)) throw new TypeError(`${state}: call must return to.someState()`);
+  const handler = isHandler(onSuccess)
+    ? (data: Data) => onSuccess(data, result, def.to)
+    : onSuccess;
 
-  // Read once, so that what is checked is also what is used.
-  const { target, data = {} } = exit;
-
-  if (!run?.to.includes(target)) {
-    throw new TypeError(`${state}: call went to "${target}", which is not in run.to`);
-  }
-
-  const needed = new Set(missing(def, state, target).map(([key]) => key));
-  const { data: fields } = nodeOf(def, target);
-
-  const fixed = Object.keys(fields).find((key) => !needed.has(key) && data[key] !== undefined);
-
-  // Fields that the target does not have are ignored, as in events: replies often have more.
-  if (fixed !== undefined) {
-    throw new TypeError(`${state}: call cannot change "${fixed}", which carries over`);
-  }
-
-  const added = [...needed].map((key): [string, Value] => {
-    const value = data[key];
-
-    if (value === undefined) {
-      throw new TypeError(`${state}: call must give "${key}" to go to "${target}"`);
-    }
-
-    return [key, value];
-  });
-
-  return enter(def, target, snap.view, Object.fromEntries(added));
+  return finish(def, snap, "onSuccess", handler);
 }
 
 /** Applies `onError`. */
 export function fail(def: Definition, snap: Snapshot): Snapshot {
-  const { state } = snap.view;
-  const onError = nodeOf(def, state).run?.onError;
+  const { onError } = runOf(def, snap);
+  const handler = isHandler(onError) ? (data: Data) => onError(data, def.to) : onError;
 
-  if (onError === undefined) throw new Error(`${state}: has no onError`);
+  return finish(def, snap, "onError", handler);
+}
 
-  if (!isHandler(onError)) return enter(def, onError, snap.view);
+function runOf(def: Definition, { view }: Snapshot): RunNode {
+  const { run } = nodeOf(def, view.state);
 
-  const draft = copy(snap.view);
-  const exit = decide(def, `${state}.onError`, () => onError(draft, def.to));
+  if (!run) throw new Error(`${view.state}: has no run`);
 
-  if (!exit) throw new TypeError(`${state}.onError: must return to.someState()`);
+  return run;
+}
+
+/** Unlike an event handler, these must say where to go: `call` is over, so nothing else would. */
+function finish(
+  def: Definition,
+  { view }: Snapshot,
+  name: string,
+  handler: string | ((data: Data) => Exit),
+): Snapshot {
+  if (!isHandler(handler)) return enter(def, handler, view);
+
+  const draft = copy(view);
+  const where = `${view.state}.${name}`;
+  const exit = decide(def, where, () => handler(draft));
+
+  if (!exit) throw new TypeError(`${where}: must return to.someState()`);
 
   return enter(def, exit.target, draft, exit.data);
 }

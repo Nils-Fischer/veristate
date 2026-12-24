@@ -32,7 +32,7 @@ describe("always", () => {
         },
         paying: {
           data: { authorized: bool(), amount },
-          run: { to: ["paid"], onError: "cart", call: never },
+          run: { call: never, onSuccess: "paid", onError: "cart" },
         },
         paid: { data: { authorized: bool() } },
       },
@@ -42,24 +42,74 @@ describe("always", () => {
     expect(check(shop)).toMatchObject({
       status: "fail",
       rule: "noPayWithoutAuth",
-      trace: ["PAY(amount: 0) → paying", "call returns paid → paid"],
+      trace: ["PAY(amount: 0) → paying", "call succeeds → paid"],
     });
   });
 
   test("tries every value that call can return", () => {
+    const size = oneOf("small", "large");
+
     const loader = machine({
       events: {},
       initial: { state: "loading" },
       states: {
-        loading: { data: {}, run: { to: ["done"], onError: "loading", call: never } },
-        done: { data: { size: oneOf("small", "large") } },
+        loading: {
+          data: {},
+          run: {
+            result: { size },
+            call: never,
+            onSuccess: (_, { size }, to) => to.done({ size }),
+            onError: "loading",
+          },
+        },
+        done: { data: { size } },
       },
       always: { small: (s) => s.state !== "done" || s.size === "small" },
     });
 
     expect(check(loader)).toMatchObject({
       status: "fail",
-      trace: ['call returns done(size: "large") → done'],
+      trace: ['call returns (size: "large") → done'],
+    });
+  });
+});
+
+describe("onSuccess", () => {
+  /** Uploads three chunks, one by one. `last` is the count at which it stops. */
+  const upload = (last: number) =>
+    machine({
+      events: {},
+      initial: { state: "sending", sent: 0 },
+      states: {
+        sending: {
+          data: { sent: int(0, 3) },
+          run: {
+            call: never,
+            onSuccess: (data, _, to) => {
+              data.sent += 1;
+
+              return data.sent === last ? to.done() : to.sending();
+            },
+            onError: "failed",
+          },
+        },
+        done: { data: { sent: int(0, 3) } },
+        failed: { data: {} },
+      },
+      always: { sentAll: (s) => s.state !== "done" || s.sent === 3 },
+      leadsTo: { ends: ["sending", ["done", "failed"]] },
+    });
+
+  test("is checked for real when it counts", () => {
+    expect(check(upload(3)).status).toBe("pass");
+    expect(check(upload(2))).toMatchObject({
+      status: "fail",
+      rule: "sentAll",
+      trace: ["call succeeds → sending", "call succeeds → done"],
+    });
+    expect(check(upload(4))).toMatchObject({
+      status: "fail",
+      reason: "done.sent = 4 is outside its type",
     });
   });
 });
@@ -124,8 +174,8 @@ describe("leadsTo", () => {
         loading: {
           data: { tries: int(0, 3) },
           run: {
-            to: ["ready"],
             call: never,
+            onSuccess: "ready",
             onError: (loading, to) => {
               if (limit === undefined) return to.loading();
 
@@ -160,7 +210,7 @@ describe("leadsTo", () => {
         states: {
           searching: {
             data: { odd: bool() },
-            run: { to: ["shown"], onError: "shown", call: never },
+            run: { call: never, onSuccess: "shown", onError: "shown" },
             on: {
               TYPE: (searching, _, to) => {
                 searching.odd = !searching.odd;

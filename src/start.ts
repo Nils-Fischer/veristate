@@ -3,7 +3,6 @@
 import {
   type Data,
   type Definition,
-  type Exit,
   type RunNode,
   type Snapshot,
   type View,
@@ -12,8 +11,9 @@ import {
   initial,
   nodeOf,
   readEvent,
+  readResult,
   send,
-  settle,
+  succeed,
   toError,
 } from "./step.ts";
 
@@ -103,7 +103,7 @@ export function start(def: Definition, options: StartOptions = {}) {
   const execute = (run: RunNode, view: View) => {
     const abort = new AbortController();
     const cleanups: Cleanup[] = [];
-    let phase: "active" | "failed" | "decided" | "left" = "active";
+    let phase: "active" | "failed" | "succeeded" | "left" = "active";
 
     const cleanUp = async (cleanup: Cleanup) => {
       try {
@@ -128,7 +128,7 @@ export function start(def: Definition, options: StartOptions = {}) {
     };
 
     const undo = (cleanup: Cleanup) => {
-      if (phase === "decided") return;
+      if (phase === "succeeded") return;
 
       cleanups.push(cleanup);
 
@@ -160,39 +160,41 @@ export function start(def: Definition, options: StartOptions = {}) {
 
       if (isLeft()) return;
 
-      let exit: Exit;
+      let result: Data;
 
       try {
-        const result = run.call(copy(view), def.to, { signal: abort.signal, undo });
-        exit = await limit(result, run.timeout, `${view.state}: call`, abort.signal);
+        const pending = run.call(copy(view), { signal: abort.signal, undo });
+        const raw = await limit(pending, run.timeout, `${view.state}: call`, abort.signal);
+        result = readResult(def, view.state, raw);
       } catch (error) {
         return recover(toError(error));
       }
 
-      let invalid: Error | undefined;
+      let broken: Error | undefined;
 
       enqueue(() => {
         if (isLeft()) return undefined;
 
         try {
-          const next = settle(def, snap, exit);
-          phase = "decided";
+          const next = succeed(def, snap, result);
+          phase = "succeeded";
 
           return next;
         } catch (error) {
-          invalid = toError(error);
+          // A bug in `onSuccess`. The work did not count, so undo it and recover.
+          broken = toError(error);
 
           return undefined;
         }
       });
 
-      if (invalid) await recover(invalid);
+      if (broken) await recover(broken);
     };
 
     void work();
 
     return () => {
-      if (phase === "decided") return;
+      if (phase === "succeeded") return;
 
       phase = "left";
       void unwind();

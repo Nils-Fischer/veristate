@@ -30,13 +30,10 @@ export const checkout = machine({
     paying: {
       data: { ...cart, amount, payment },
       run: {
-        to: ["paid", "cart"],
+        result: { ok: bool(), receipt: text() },
         timeout: 10_000,
-        call: async ({ payment, amount }, to, { signal }) => {
-          const charge = await bank.charge(payment, amount, signal);
-
-          return charge.ok ? to.paid({ receipt: charge.receipt }) : to.cart();
-        },
+        call: ({ payment, amount }, { signal }) => bank.charge(payment, amount, signal),
+        onSuccess: (_, { ok, receipt }, to) => (ok ? to.paid({ receipt }) : to.cart()),
         onError: (_, to) => to.voiding({ tries: 0 }),
       },
       on: { CANCEL: (_, __, to) => to.voiding({ tries: 0 }) },
@@ -45,13 +42,9 @@ export const checkout = machine({
     voiding: {
       data: { ...cart, payment, tries: int(0, 3) },
       run: {
-        to: ["cart"],
         timeout: 10_000,
-        call: async ({ payment }, to, { signal }) => {
-          await bank.void(payment, signal);
-
-          return to.cart();
-        },
+        call: ({ payment }, { signal }) => bank.void(payment, signal),
+        onSuccess: "cart",
         onError: (data, to) => {
           if (data.tries >= 3) return to.needsSupport();
 

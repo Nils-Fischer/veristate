@@ -139,12 +139,3 @@ export function sampling(field: Field): string | undefined {
 
   return field.check.length < count ? `${field.check.length} of ${count} values` : undefined;
 }
-
-/** True if every value of `from` has the type of `to`. Must agree with `Missing` in machine.ts. */
-export function carries(from: Field | undefined, to: Field): boolean {
-  if (from?.kind === "oneOf" && to.kind === "oneOf") {
-    return from.values.every((v) => to.values.includes(v));
-  }
-
-  return from?.kind === to.kind || (from?.kind === "oneOf" && to.kind === "text");
-}

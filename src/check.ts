@@ -1,18 +1,18 @@
 // Explores every reachable state and checks the rules. Exhaustive for the declared states
-// and the tested values. It never runs `call`: it tries every result that `call` may give.
+// and the tested values. It never runs `call`: it runs `onSuccess` with every result that
+// `run.result` allows, and `onError`.
 
 import { type Fields, sampling, type Value, valuesOf } from "./fields.ts";
 import {
   type Data,
   type Definition,
   type Snapshot,
-  exitTo,
   fail,
   initial,
-  missing,
   nodeOf,
+  readResult,
   send,
-  settle,
+  succeed,
   toError,
 } from "./step.ts";
 
@@ -158,15 +158,13 @@ function* stepsFrom(def: Definition, snap: Snapshot, notes: Set<string>): Genera
 
   if (!snap.running || !node.run) return;
 
-  for (const target of new Set(node.run.to)) {
-    const fields = Object.fromEntries(missing(def, state, target));
+  for (const result of combinations(node.run.result ?? {}, `${state}.result`, notes)) {
+    const given = show(result);
 
-    for (const data of combinations(fields, target, notes)) {
-      yield {
-        label: `call returns ${target}${show(data)}`,
-        take: () => settle(def, snap, exitTo(target, data)),
-      };
-    }
+    yield {
+      label: given ? `call returns ${given}` : "call succeeds",
+      take: () => succeed(def, snap, readResult(def, state, result)),
+    };
   }
 
   yield { label: "call fails", take: () => fail(def, snap) };

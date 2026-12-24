@@ -23,9 +23,15 @@ const good = machine({
         STOP: "c",
       },
       run: {
-        to: ["b", "c"],
+        result: { n, color: oneOf("red", "blue") },
+        call: async (a) => ({ n: a.ok ? 1 : 0, color: "red" }),
+        onSuccess: (a, result, to) => {
+          result satisfies { n: number; color: "red" | "blue" };
+          a.ok = result.color === "red";
+
+          return a.ok ? to.b({ n: result.n }) : to.c();
+        },
         onError: (a, to) => (a.ok ? to.a() : to.c()),
-        call: async (a, to) => (a.ok ? to.b({ n: 1 }) : to.c()),
       },
     },
     b,
@@ -97,20 +103,20 @@ machine({
     a: {
       data: { ok: bool() },
       run: {
-        to: ["b"],
-        onError: "c",
-        call: async (_, to) => {
-          // @ts-expect-error `c` is not in `to`
-          void to.c();
-          // @ts-expect-error `call` cannot change data that the state already has
-          void to.b({ n: 1, ok: false });
+        result: { n },
+        // @ts-expect-error `n` is a number
+        call: async () => ({ n: "1" }),
+        onSuccess: (a, result, to) => {
+          // @ts-expect-error not in `result`
+          void result.other;
+          // @ts-expect-error `a` has no field `n`
+          a.n = 1;
+          // @ts-expect-error `b` needs `n`
+          void to.b();
 
-          const reply = { n: 1, ok: false };
-          // @ts-expect-error the same, through a variable
-          void to.b(reply);
-
-          return to.b({ n: 1 });
+          return to.b(result);
         },
+        onError: "c",
       },
     },
     b,
@@ -124,12 +130,56 @@ machine({
     a: {
       data: { ok: bool() },
       run: {
-        to: ["c"],
+        // More fields than declared are fine: replies often have them.
+        result: { n },
+        call: async () => {
+          const reply = { n: 1, more: true };
+
+          return reply;
+        },
+        // @ts-expect-error `b` needs `n`, so the short form is not allowed
+        onSuccess: "b",
         onError: "c",
+      },
+    },
+    b,
+    c,
+  },
+});
+
+machine({
+  ...base,
+  states: {
+    a: {
+      data: { ok: bool() },
+      run: {
+        call: async () => ({ n: 1 }),
+        onSuccess: (_, result, to) => {
+          // @ts-expect-error there is no `result` declaration
+          void result.n;
+
+          return to.c();
+        },
+        onError: "c",
+      },
+    },
+    b,
+    c,
+  },
+});
+
+machine({
+  ...base,
+  states: {
+    a: {
+      data: { ok: bool() },
+      run: {
+        call: async () => {},
         // @ts-expect-error one path returns nothing
-        call: async (a, to) => {
+        onSuccess: (a, _, to) => {
           if (a.ok) return to.c();
         },
+        onError: "c",
       },
     },
     b,
@@ -143,7 +193,7 @@ machine({
     a: {
       data: { ok: bool() },
       // @ts-expect-error onError is required
-      run: { to: ["c"], call: async (_, to) => to.c() },
+      run: { call: async () => {}, onSuccess: "c" },
     },
     b,
     c,

@@ -20,16 +20,6 @@ export type To<S, F> = {
     : (data: Show<Missing<F, S[T]> & Partial<DataOf<S[T]>>>) => Exit;
 };
 
-/** The data that `call` must give for target `T`. It cannot change what carries over. */
-type Added<F, T> = Missing<F, T> & { [K in Exclude<keyof T, keyof Missing<F, T>>]?: never };
-
-/** `call` can go only to the states in `run.to`, and can only add the data they still need. */
-type RunTo<S, F, L> = {
-  readonly [
-    T in keyof S as L extends readonly (infer N)[] ? (T extends N ? T : never) : never
-  ]: {} extends Missing<F, S[T]> ? () => Exit : (data: Show<Added<F, S[T]>>) => Exit;
-};
-
 /** States that need no new data. */
 type Direct<S, F> = { [T in keyof S]: {} extends Missing<F, S[T]> ? T : never }[keyof S];
 
@@ -37,15 +27,19 @@ type Handler<S, F, E> =
   | Direct<S, F>
   | ((data: DataOf<F>, event: DataOf<E>, to: To<S, F>) => Exit | void);
 
+type OnSuccess<S, F, R> =
+  | Direct<S, F>
+  | ((data: DataOf<F>, result: DataOf<R>, to: To<S, F>) => Exit);
+
 type OnError<S, F> = Direct<S, F> | ((data: DataOf<F>, to: To<S, F>) => Exit);
 
 export interface RunTools {
-  /** Aborted if `call` fails, exceeds `timeout`, or the state is left before `call` decides. */
+  /** Aborted if `call` fails, exceeds `timeout`, or the state is left before `call` ends. */
   readonly signal: AbortSignal;
   /**
-   * Registers cleanup for work that `call` has done. It runs, last one first, if this call
-   * does not decide the next state: it failed, timed out, or the state was left. Cleanup that is
-   * registered after that runs too, in the order it comes, but `onError` does not wait for it.
+   * Registers cleanup for work that `call` has done. It runs, last one first, if the result
+   * does not count: `call` failed, timed out, or the state was left. Cleanup that is registered
+   * after that runs too, in the order it comes, but `onError` does not wait for it.
    */
   readonly undo: (cleanup: () => Promise<void> | void) => void;
 }
@@ -57,7 +51,13 @@ export type SnapshotOf<S> = {
 
 type FieldsAt<S, K> = K extends keyof S ? S[K] : never;
 
-export interface MachineConfig<S, E, L> {
+/** The declared result. Without `result`, `onSuccess` gets an empty object. */
+type ResultAt<R, K extends keyof R> = R[K] extends Fields ? R[K] : {};
+
+/** Without `result`, nobody reads what `call` returns, so it can be anything. */
+type AnyUnlessDeclared<T> = T extends Fields ? never : unknown;
+
+export interface MachineConfig<S, E, R> {
   /** What the outside can send, with its payload. */
   events: E;
   /** A state with neither `on` nor `run` is final. */
@@ -67,29 +67,34 @@ export interface MachineConfig<S, E, L> {
       /** What to do with each event. Change `data` directly. Return `to.x()` to move. */
       on?: { [Q in keyof E]?: Handler<S, S[K], E[Q]> };
       run?: {
-        to: readonly NoInfer<keyof S>[];
         /**
-         * Where to go if `call` throws, times out, or returns something invalid. The checker
-         * runs this, so it must be synchronous and pure. Going to the same state runs `call`
-         * again.
+         * Where to go if `call` throws, times out, or returns something that does not fit
+         * `result`, or if `onSuccess` throws. The checker runs this, so it must be synchronous and pure. Going to the same
+         * state runs `call` again.
          */
         onError: OnError<S, S[K]>;
         /** Milliseconds, for `call` and for each cleanup. At most 2,147,483,647 (24 days). */
         timeout?: number;
         call: unknown;
+        onSuccess: unknown;
       };
     };
   } & {
-    [K in keyof L]: {
+    [K in keyof R]: {
       /** Async work. Starts when the state is entered. */
       run?: {
-        /** Every state that `call` can go to. The checker tries all of them. */
-        to: L[K];
+        /**
+         * The fields of the result that `onSuccess` uses. The runtime checks them, and the checker
+         * tries their values. Leave it out if `onSuccess` needs no result.
+         */
+        result?: R[K];
+        /** Outside code. The checker never runs it. */
         call: (
           data: Readonly<DataOf<FieldsAt<S, K>>>,
-          to: RunTo<S, FieldsAt<S, K>, L[K]>,
           tools: RunTools,
-        ) => Promise<Exit>;
+        ) => Promise<Readonly<DataOf<NoInfer<ResultAt<R, K>>>> | AnyUnlessDeclared<NoInfer<R[K]>>>;
+        /** Where to go with the result. Works like an event handler, but must return `to.x()`. */
+        onSuccess: OnSuccess<S, FieldsAt<S, K>, NoInfer<ResultAt<R, K>>>;
       };
     };
   };
@@ -129,8 +134,8 @@ const MAX_TIMEOUT = 2 ** 31 - 1;
 export function machine<
   const S extends Record<string, Fields>,
   const E extends Record<string, Fields>,
-  const L extends Record<string, unknown>,
->(config: MachineConfig<S, E, L>): Machine<S, E> {
+  const R extends Record<string, unknown>,
+>(config: MachineConfig<S, E, R>): Machine<S, E> {
   onlyPlainKeys("events", config.events);
   onlyPlainKeys("states", config.states);
   onlyPlainKeys("always", config.always);
@@ -141,6 +146,7 @@ export function machine<
   for (const [name, node] of Object.entries(config.states)) {
     onlyPlainKeys(`${name}.data`, node.data);
     onlyPlainKeys(`${name}.on`, node.on);
+    onlyPlainKeys(`${name}.run.result`, node.run?.result);
 
     const timeout = node.run?.timeout;
 

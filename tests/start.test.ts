@@ -1,5 +1,5 @@
 import { expect, test, vi } from "vite-plus/test";
-import { int, machine, type RunTools, text } from "../src/index.ts";
+import { bool, int, machine, type RunTools, text } from "../src/index.ts";
 
 interface Reply {
   ok: boolean;
@@ -29,13 +29,10 @@ const shop = (charge: Charge, timeout?: number) =>
       paying: {
         data: { tries: int(0, 5), amount },
         run: {
-          to: ["paid", "cart"],
+          result: { ok: bool(), id: text() },
           ...(timeout === undefined ? undefined : { timeout }),
-          call: async ({ amount }, to, tools) => {
-            const reply = await charge(amount, tools);
-
-            return reply.ok ? to.paid({ receipt: reply.id }) : to.cart();
-          },
+          call: ({ amount }, tools) => charge(amount, tools),
+          onSuccess: (_, { ok, id }, to) => (ok ? to.paid({ receipt: id }) : to.cart()),
           onError: "unconfirmed",
         },
         on: { CANCEL: "cart" },
@@ -59,7 +56,7 @@ const open = (charge: Charge, timeout?: number) => {
   return { running, states, errors };
 };
 
-test("runs call and carries its data into the next state", async () => {
+test("runs call and gives its result to onSuccess", async () => {
   const { running, states } = open(async (amount) => ({ ok: true, id: `r${amount}` }));
 
   running.send("PAY", { amount: 5 });
@@ -72,16 +69,19 @@ test("goes to onError if call throws, returns wrong data, or takes too long", as
   const thrown = open(() => Promise.reject(new Error("offline")));
   // The bank breaks its own contract: the id is a number.
   const wrong = open(async () => JSON.parse('{ "ok": true, "id": 7 }'));
+  const empty = open(async () => JSON.parse("null"));
   const slow = open(() => new Promise(() => {}), 20);
+  const all = [thrown, wrong, empty, slow];
 
-  for (const { running } of [thrown, wrong, slow]) running.send("PAY", { amount: 5 });
+  for (const { running } of all) running.send("PAY", { amount: 5 });
 
-  for (const { running } of [thrown, wrong, slow]) {
+  for (const { running } of all) {
     await vi.waitFor(() => expect(running.current).toEqual({ state: "unconfirmed", tries: 1 }));
   }
 
   expect(thrown.errors).toEqual(["offline"]);
-  expect(wrong.errors).toEqual(["paid.receipt = 7 is outside its type"]);
+  expect(wrong.errors).toEqual(["paying.result.id = 7 is outside its type"]);
+  expect(empty.errors).toEqual(["paying.result.ok = undefined is outside its type"]);
   expect(slow.errors).toEqual(["paying: call took longer than 20 ms"]);
 });
 
@@ -172,14 +172,12 @@ test("enters the same state again to retry, with updated data", async () => {
       loading: {
         data: { tries: int(0, 3) },
         run: {
-          to: ["ready"],
-          call: async (_, to) => {
+          call: async () => {
             calls += 1;
 
             if (calls < 3) throw new Error("offline");
-
-            return to.ready();
           },
+          onSuccess: "ready",
           onError: (loading, to) => {
             loading.tries += 1;
 
@@ -196,6 +194,50 @@ test("enters the same state again to retry, with updated data", async () => {
   await vi.waitFor(() => expect(running.current).toEqual({ state: "ready", tries: 2 }));
 });
 
+test("onSuccess replaces data, and a result it cannot store goes to undo and onError", async () => {
+  const undone: number[] = [];
+  let added = 2;
+
+  const counter = machine({
+    events: { NEXT: {} },
+    initial: { state: "adding", total: 1 },
+    states: {
+      adding: {
+        data: { total: int(0, 5) },
+        run: {
+          result: { added: int(0, 9) },
+          call: async (_, { undo }) => {
+            const taken = added;
+            undo(() => void undone.push(taken));
+
+            return { added: taken };
+          },
+          onSuccess: (data, { added }, to) => {
+            data.total += added;
+
+            return to.resting();
+          },
+          onError: "failed",
+        },
+      },
+      resting: { data: { total: int(0, 5) }, on: { NEXT: "adding" } },
+      failed: { data: { total: int(0, 5) } },
+    },
+  });
+
+  const errors: string[] = [];
+  const running = counter.start({ onFailure: (error) => void errors.push(error.message) });
+
+  await vi.waitFor(() => expect(running.current).toEqual({ state: "resting", total: 3 }));
+  expect(undone).toEqual([]);
+
+  added = 9;
+  running.send("NEXT");
+  await vi.waitFor(() => expect(running.current).toEqual({ state: "failed", total: 3 }));
+  expect(undone).toEqual([9]);
+  expect(errors).toEqual(["resting.total = 12 is outside its type"]);
+});
+
 test("keeps data that an event changes while call runs", async () => {
   let reply = () => {};
 
@@ -206,13 +248,14 @@ test("keeps data that an event changes while call runs", async () => {
       sending: {
         data: { name: text() },
         run: {
-          to: ["sent"],
-          onError: "sending",
-          call: async (_, to) => {
+          result: { status: int(100, 599) },
+          call: async () => {
             await new Promise<void>((resolve) => (reply = resolve));
 
-            return to.sent(new Response(null, { status: 201 }));
+            return new Response(null, { status: 201 });
           },
+          onSuccess: (_, { status }, to) => to.sent({ status }),
+          onError: "sending",
         },
         on: {
           RENAME: (sending, { name }) => {
