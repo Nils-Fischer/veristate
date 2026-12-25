@@ -5,6 +5,10 @@ State machines in TypeScript that run your app and check their own rules.
 You write one machine. `start()` runs it. `veristate check` visits every state it can reach and
 shows the steps that break a rule.
 
+```shell
+npm install veristate
+```
+
 ## Example
 
 ```ts

@@ -119,7 +119,10 @@ export const bootstrap = (ports: BootstrapPorts, fixed: boolean) =>
           RETRY: (data, _, to) => {
             const again = data.seen === "established";
 
-            return again && fixed ? to.ensuringIdentity() : to.signingIn({ again });
+            // An old error must not count against the new sign-in.
+            return again && fixed
+              ? to.ensuringIdentity()
+              : to.signingIn({ again, seen: "pending" });
           },
           SESSION: (data, { session }, to) => {
             data.seen = session;
