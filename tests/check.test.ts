@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vite-plus/test";
 import { checkout } from "../examples/checkout.ts";
-import { bool, check, int, machine, oneOf } from "../src/index.ts";
+import { bool, check, int, machine, nullable, oneOf, text } from "../src/index.ts";
 
 const never = () => Promise.reject(new Error("the checker must not run call"));
 
@@ -41,8 +41,9 @@ describe("always", () => {
 
     expect(check(shop)).toMatchObject({
       status: "fail",
-      rule: "noPayWithoutAuth",
-      trace: ["PAY(amount: 0) → paying", "call succeeds → paid"],
+      failures: [
+        { rule: "noPayWithoutAuth", trace: ["PAY(amount: 0) → paying", "call succeeds → paid"] },
+      ],
     });
   });
 
@@ -69,7 +70,175 @@ describe("always", () => {
 
     expect(check(loader)).toMatchObject({
       status: "fail",
-      trace: ['call returns (size: "large") → done'],
+      failures: [{ trace: ['call returns (size: "large") → done'] }],
+    });
+  });
+});
+
+test("reports every broken rule once, with its shortest trace", () => {
+  const light = machine({
+    events: { NEXT: {}, DIM: {} },
+    initial: { state: "red", level: 2 },
+    states: {
+      red: {
+        data: { level: int(0, 2) },
+        on: {
+          NEXT: "green",
+          DIM: (red) => {
+            red.level -= 1;
+          },
+        },
+      },
+      green: { data: { level: int(0, 2) }, on: { NEXT: "red" } },
+    },
+    always: {
+      bright: (s) => s.level > 1,
+      neverGreen: (s) => s.state !== "green",
+      known: (s) => s.level < 3,
+    },
+    leadsTo: { stops: ["green", ["red"]] },
+  });
+
+  expect(check(light)).toMatchObject({
+    status: "fail",
+    complete: true,
+    failures: [
+      { rule: "neverGreen", trace: ["NEXT → green"] },
+      { rule: "bright", trace: ["DIM → red"] },
+      { rule: "no errors", trace: ["DIM → red", "DIM → red", "DIM"] },
+      { rule: "stops", trace: ["NEXT → green"] },
+    ],
+  });
+  expect(check(light, { maxStates: 2 })).toMatchObject({
+    status: "fail",
+    complete: false,
+    failures: [{ rule: "neverGreen" }],
+  });
+});
+
+test("tries a timeout only if there is one", () => {
+  const loader = (timeout: { timeout?: number }) =>
+    machine({
+      events: {},
+      initial: { state: "loading" },
+      states: {
+        loading: {
+          data: {},
+          run: {
+            ...timeout,
+            call: never,
+            onSuccess: "ready",
+            onError: (_, reason, to) => (reason === "timeout" ? to.slow() : to.failed()),
+          },
+        },
+        ready: { data: {} },
+        slow: { data: {} },
+        failed: { data: {} },
+      },
+      always: { fast: (s) => s.state !== "slow" },
+    });
+
+  expect(check(loader({}))).toMatchObject({ status: "pass" });
+  expect(check(loader({ timeout: 5 }))).toMatchObject({
+    failures: [{ rule: "fast", trace: ["call times out → slow"] }],
+  });
+});
+
+test("tries null and every nested value, and says what it sampled", () => {
+  const place = { name: text({ check: ["Seoul"] }), size: { rooms: int(1, 2) } };
+
+  const search = (guarded: boolean) =>
+    machine({
+      events: { PICK: { place: nullable(place) }, GROW: {} },
+      initial: { state: "open", place: null },
+      states: {
+        open: {
+          data: { place: nullable(place) },
+          on: {
+            PICK: (data, { place }) => {
+              data.place = place;
+            },
+            GROW: (data) => {
+              if (data.place && (!guarded || data.place.size.rooms < 2)) data.place.size.rooms += 1;
+            },
+          },
+        },
+      },
+    });
+
+  expect(check(search(true))).toEqual({
+    status: "pass",
+    states: 3,
+    notes: ["PICK.place.name: tested with 1 sample strings"],
+  });
+  expect(check(search(false))).toMatchObject({
+    failures: [
+      {
+        reason: "open.place.size.rooms = 3 is outside its type",
+        trace: ['PICK(place: {"name":"Seoul","size":{"rooms":2}}) → open', "GROW"],
+      },
+    ],
+  });
+});
+
+describe("deadlines", () => {
+  /** Two clients that must agree. They can disagree forever. `limited`: which states have a limit. */
+  const agree = (limited: ("asking" | "waiting")[], leaves = true) =>
+    machine({
+      events: { READY: {} },
+      initial: { state: "asking" },
+      states: {
+        asking: { data: {}, run: { call: never, onSuccess: "waiting", onError: "asking" } },
+        waiting: { data: {}, on: { READY: "asking" } },
+        failed: { data: {} },
+      },
+      deadlines: { start: { states: limited, ms: 100, onTimeout: "failed" } },
+      always: { neverFails: (s) => leaves || s.state !== "failed" },
+      leadsTo: { ends: ["asking", ["failed"]] },
+    });
+
+  test("end every loop and every rest inside them", () => {
+    expect(check(agree(["asking", "waiting"]))).toMatchObject({ status: "pass" });
+  });
+
+  test("do not end what is outside them", () => {
+    // Each state is left in time, again and again.
+    for (const limited of ["asking", "waiting"] as const) {
+      expect(check(agree([limited]))).toMatchObject({
+        failures: [
+          { rule: "ends", trace: [], repeats: ["call succeeds → waiting", "READY → asking"] },
+        ],
+      });
+    }
+  });
+
+  test("can be over in any of their states", () => {
+    expect(check(agree(["waiting"], false))).toMatchObject({
+      failures: [
+        { rule: "neverFails", trace: ["call succeeds → waiting", 'deadline "start" → failed'] },
+        { rule: "ends" },
+      ],
+    });
+  });
+
+  test("show a loop that leaves each of them in time", () => {
+    const relay = machine({
+      events: { PASS: {}, SPIN: {} },
+      initial: { state: "a" },
+      states: {
+        a: { data: {}, on: { SPIN: "a", PASS: "b" } },
+        b: { data: {}, on: { PASS: "a" } },
+        end: { data: {} },
+      },
+      deadlines: {
+        first: { states: ["a"], ms: 1, onTimeout: "end" },
+        second: { states: ["b"], ms: 1, onTimeout: "end" },
+      },
+      leadsTo: { ends: ["a", ["end"]] },
+    });
+
+    expect(check(relay)).toMatchObject({
+      failures: [{ rule: "ends", repeats: expect.arrayContaining(["PASS → b", "PASS → a"]) }],
     });
   });
 });
@@ -104,12 +273,11 @@ describe("onSuccess", () => {
     expect(check(upload(3)).status).toBe("pass");
     expect(check(upload(2))).toMatchObject({
       status: "fail",
-      rule: "sentAll",
-      trace: ["call succeeds → sending", "call succeeds → done"],
+      failures: [{ rule: "sentAll", trace: ["call succeeds → sending", "call succeeds → done"] }],
     });
     expect(check(upload(4))).toMatchObject({
       status: "fail",
-      reason: "done.sent = 4 is outside its type",
+      failures: [{ reason: "done.sent = 4 is outside its type" }],
     });
   });
 });
@@ -134,8 +302,9 @@ describe("mistakes in handlers", () => {
   test("finds a value outside its range", () => {
     expect(check(counter((n) => n + 1))).toMatchObject({
       status: "fail",
-      reason: "on.n = 3 is outside its type",
-      trace: ["ADD → on", "ADD → on", "ADD"],
+      failures: [
+        { reason: "on.n = 3 is outside its type", trace: ["ADD → on", "ADD → on", "ADD"] },
+      ],
     });
     expect(check(counter((n) => (n + 1) % 3)).status).toBe("pass");
   });
@@ -159,7 +328,7 @@ describe("mistakes in handlers", () => {
 
     expect(check(door)).toMatchObject({
       status: "fail",
-      reason: "closed.OPEN: to.open() was called but not returned",
+      failures: [{ reason: "closed.OPEN: to.open() was called but not returned" }],
     });
   });
 });
@@ -176,7 +345,7 @@ describe("leadsTo", () => {
           run: {
             call: never,
             onSuccess: "ready",
-            onError: (loading, to) => {
+            onError: (loading, _, to) => {
               if (limit === undefined) return to.loading();
 
               if (loading.tries >= limit) return to.failed();
@@ -196,8 +365,7 @@ describe("leadsTo", () => {
   test("fails if retries never end, and passes if they are limited", () => {
     expect(check(loader(undefined))).toMatchObject({
       status: "fail",
-      rule: "loads",
-      repeats: ["call fails → loading"],
+      failures: [{ rule: "loads", repeats: ["call fails → loading"] }],
     });
     expect(check(loader(3)).status).toBe("pass");
   });
@@ -224,7 +392,7 @@ describe("leadsTo", () => {
         leadsTo: { shows: ["searching", ["shown"]] },
       });
 
-    expect(check(search(true))).toMatchObject({ status: "fail", rule: "shows" });
+    expect(check(search(true))).toMatchObject({ status: "fail", failures: [{ rule: "shows" }] });
     expect(check(search(false)).status).toBe("pass");
   });
 
@@ -236,8 +404,30 @@ describe("leadsTo", () => {
       leadsTo: { ships: ["paid", ["shipped"]] },
     });
 
-    expect(check(order)).toMatchObject({ status: "fail", rule: "ships", trace: [], repeats: [] });
+    expect(check(order)).toMatchObject({
+      status: "fail",
+      failures: [{ rule: "ships", trace: [], repeats: [] }],
+    });
   });
+});
+
+test("does not pass a rule that it cannot check", () => {
+  const light = (rules: { always?: object; leadsTo?: object }) =>
+    machine({
+      events: {},
+      initial: { state: "red" },
+      states: { red: { data: {} }, green: { data: {} } },
+      // What JavaScript can pass.
+      ...Object(rules),
+    });
+
+  expect(check(light({ always: { never: async () => false } }))).toMatchObject({
+    failures: [{ rule: "never", reason: "the rule must return true or false" }],
+  });
+
+  for (const from of ["gren", 1, undefined]) {
+    expect(() => light({ leadsTo: { ends: [from, ["green"]] } })).toThrow("there is no state");
+  }
 });
 
 test("reports unreachable states, and stops at the state limit", () => {

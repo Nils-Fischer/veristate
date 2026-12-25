@@ -2,7 +2,7 @@
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { type CheckResult, check } from "./check.ts";
+import { type CheckResult, check, type Failure } from "./check.ts";
 import type { Machine } from "./machine.ts";
 
 const USAGE = "Usage: veristate check <file...> [--max-states <n>]";
@@ -62,7 +62,7 @@ async function checkFile(file: string, maxStates: number): Promise<number> {
     const result = check(machine, { maxStates });
     console.log(format(name, result));
 
-    if (result.status === "incomplete") code = 2;
+    if (result.status === "incomplete" || (result.status === "fail" && !result.complete)) code = 2;
     else if (result.status === "fail") code = Math.max(code, 1);
   }
 
@@ -80,15 +80,24 @@ function format(name: string, result: CheckResult): string {
       return `INCOMPLETE ${name}: stopped after ${result.states} states. No error so far. Limit the data, or raise --max-states`;
     case "fail":
       return [
-        `FAIL ${name}: ${result.rule}`,
-        `  ${result.reason}`,
-        ...[...result.trace, ...result.repeats].map((label, i) => {
-          const loop = i === result.trace.length ? "  (from here it can repeat forever)" : "";
-
-          return `  ${i + 1}. ${label}${loop}`;
-        }),
+        ...result.failures.map((failure) => formatFailure(name, failure)),
+        ...(result.complete
+          ? []
+          : [`INCOMPLETE ${name}: stopped after ${result.states} states, so there can be more`]),
       ].join("\n");
   }
+}
+
+function formatFailure(name: string, { rule, reason, trace, repeats }: Failure): string {
+  return [
+    `FAIL ${name}: ${rule}`,
+    `  ${reason}`,
+    ...[...trace, ...repeats].map((label, i) => {
+      const loop = i === trace.length ? "  (from here it can repeat forever)" : "";
+
+      return `  ${i + 1}. ${label}${loop}`;
+    }),
+  ].join("\n");
 }
 
 let code = 2;

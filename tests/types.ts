@@ -1,5 +1,14 @@
 // Each @ts-expect-error must fail to compile. `vp check` verifies this file.
-import { bool, int, machine, oneOf } from "../src/index.ts";
+import {
+  bool,
+  type Fields,
+  int,
+  type Machine,
+  machine,
+  nullable,
+  oneOf,
+  text,
+} from "../src/index.ts";
 
 const n = int(0, 1);
 
@@ -31,7 +40,11 @@ const good = machine({
 
           return a.ok ? to.b({ n: result.n }) : to.c();
         },
-        onError: (a, to) => (a.ok ? to.a() : to.c()),
+        onError: (a, reason, to) => {
+          reason satisfies "timeout" | "error";
+
+          return a.ok ? to.a() : to.c();
+        },
       },
     },
     b,
@@ -40,6 +53,8 @@ const good = machine({
   always: { fine: (s) => s.state !== "b" || s.n < 2 },
   leadsTo: { ends: ["a", ["c"]] },
 });
+
+[good] satisfies Machine[];
 
 const running = good.start();
 
@@ -54,6 +69,34 @@ running.send("GO");
 
 // @ts-expect-error unknown event
 running.send("NOPE");
+
+// @ts-expect-error it lacks an event
+good satisfies Machine<Record<string, Fields>, { GO: { n: typeof n }; STOP: {}; MORE: {} }>;
+
+const wide: Fields = { n };
+
+const map = machine({
+  events: { MOVE: wide },
+  initial: { state: "map" },
+  states: { map: { data: {} } },
+}).start();
+
+map.send("MOVE", { n: 1 });
+
+// @ts-expect-error the payload is missing
+map.send("MOVE");
+
+const login = (byEmail: boolean) =>
+  machine({
+    events: { SIGN_IN: byEmail ? { email: text() } : { phone: text() } },
+    initial: { state: "form" },
+    states: { form: { data: {} } },
+  }).start();
+
+login(true).send("SIGN_IN", { email: "a@b.com" });
+
+// @ts-expect-error the payload is missing
+login(true).send("SIGN_IN");
 
 const either = (name: "GO" | "STOP") => {
   // @ts-expect-error GO needs a payload
@@ -78,6 +121,11 @@ machine({
           a.ok = 1;
           // @ts-expect-error unknown state
           void to.nope();
+          // @ts-expect-error not an object
+          void to.c("text");
+
+          // @ts-expect-error not an object
+          void to.b("text");
 
           // @ts-expect-error `b` needs `n`
           return to.b();
@@ -116,6 +164,24 @@ machine({
 
           return to.b(result);
         },
+        onError: "c",
+      },
+    },
+    b,
+    c,
+  },
+});
+
+machine({
+  ...base,
+  states: {
+    a: {
+      data: { ok: bool() },
+      run: {
+        // @ts-expect-error `bool` must be called
+        result: { ok: bool },
+        call: async () => ({ ok: true }),
+        onSuccess: "c",
         onError: "c",
       },
     },
@@ -211,3 +277,82 @@ const colors: string[] = ["red"];
 
 // @ts-expect-error TypeScript cannot know these strings
 oneOf(...colors);
+
+const place = { name: text(), size: { rooms: n } };
+
+const nested = machine({
+  events: { PICK: { place: nullable(place) } },
+  initial: { state: "a", place: null },
+  states: {
+    a: {
+      data: { place: nullable(place) },
+      on: {
+        PICK: (a, event, to) => {
+          a.place = event.place;
+          // @ts-expect-error it can be null
+          a.place.size.rooms = 1;
+
+          if (!a.place) return;
+
+          a.place.size.rooms = 1;
+          // @ts-expect-error wrong value type
+          a.place.name = 1;
+          // @ts-expect-error `b` needs a place, and TypeScript cannot carry over `null`
+          void to.b();
+
+          return to.b({ place: a.place });
+        },
+      },
+    },
+    b: { data: { place } },
+  },
+  always: { named: (s) => s.state !== "b" || s.place.name !== "" },
+}).start();
+
+nested.send("PICK", { place: { name: "x", size: { rooms: 1 } } });
+
+// @ts-expect-error `size` is missing
+nested.send("PICK", { place: { name: "x" } });
+
+if (nested.current.state === "b") {
+  // @ts-expect-error snapshots are read-only
+  nested.current.place.name = "y";
+}
+
+const groups = {
+  events: { STOP: {} },
+  initial: { state: "a", ok: true, n: 0 },
+  states: { a: { data: { ok: bool(), n } }, b: { data: { ok: bool() } }, c },
+} as const;
+
+machine({
+  ...groups,
+  deadlines: {
+    short: { states: ["a"], ms: 1, onTimeout: "b" },
+    long: {
+      states: ["a", "b"],
+      ms: 2,
+      onTimeout: (data, to) => {
+        data.ok = false;
+        // @ts-expect-error only `a` has `n`
+        data.n = 1;
+        // @ts-expect-error it must leave its states
+        void to.a();
+
+        return to.c();
+      },
+    },
+  },
+});
+
+machine({
+  ...groups,
+  // @ts-expect-error it must leave its states
+  deadlines: { start: { states: ["a", "b"], ms: 1, onTimeout: "b" } },
+});
+
+machine({
+  ...groups,
+  // @ts-expect-error unknown state
+  deadlines: { start: { states: ["a", "nope"], ms: 1, onTimeout: "c" } },
+});

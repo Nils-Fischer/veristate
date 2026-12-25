@@ -34,7 +34,7 @@ export const checkout = machine({
         timeout: 10_000,
         call: ({ payment, amount }, { signal }) => bank.charge(payment, amount, signal),
         onSuccess: (_, { ok, receipt }, to) => (ok ? to.paid({ receipt }) : to.cart()),
-        onError: (_, to) => to.voiding({ tries: 0 }),
+        onError: (_, __, to) => to.voiding({ tries: 0 }),
       },
       on: { CANCEL: (_, __, to) => to.voiding({ tries: 0 }) },
     },
@@ -45,7 +45,7 @@ export const checkout = machine({
         timeout: 10_000,
         call: ({ payment }, { signal }) => bank.void(payment, signal),
         onSuccess: "cart",
-        onError: (data, to) => {
+        onError: (data, _, to) => {
           if (data.tries >= 3) return to.needsSupport();
 
           data.tries += 1;

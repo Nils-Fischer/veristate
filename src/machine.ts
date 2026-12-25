@@ -1,8 +1,16 @@
 // The DSL. Types do the work here; `machine()` itself only stores the definition.
 
-import type { DataOf, Fields, Value, ValueOf } from "./fields.ts";
+import {
+  type Data,
+  type DataOf,
+  type Field,
+  type Fields,
+  type Frozen,
+  isNested,
+  type ValueOf,
+} from "./fields.ts";
 import { type StartOptions, start } from "./start.ts";
-import { type Definition, type Exit, exitTo } from "./step.ts";
+import { type Definition, type Exit, exitTo, initial, type Reason } from "./step.ts";
 
 type Show<T> = { [K in keyof T]: T[K] } & {};
 
@@ -16,8 +24,8 @@ type Missing<F, T> = {
 /** Handlers can go to any state. Data that both states have carries over. */
 export type To<S, F> = {
   readonly [T in keyof S]: {} extends Missing<F, S[T]>
-    ? (data?: Partial<DataOf<S[T]>>) => Exit
-    : (data: Show<Missing<F, S[T]> & Partial<DataOf<S[T]>>>) => Exit;
+    ? (data?: Partial<DataOf<S[T]>> & object) => Exit
+    : (data: Show<Missing<F, S[T]> & Partial<DataOf<S[T]>>> & object) => Exit;
 };
 
 /** States that need no new data. */
@@ -31,7 +39,14 @@ type OnSuccess<S, F, R> =
   | Direct<S, F>
   | ((data: DataOf<F>, result: DataOf<R>, to: To<S, F>) => Exit);
 
-type OnError<S, F> = Direct<S, F> | ((data: DataOf<F>, to: To<S, F>) => Exit);
+type OnError<S, F> = Direct<S, F> | ((data: DataOf<F>, reason: Reason, to: To<S, F>) => Exit);
+
+/** The fields that all states of a group have. */
+type Shared<S, G extends keyof S> = { [K in Extract<keyof S[G], string>]: S[G][K] };
+
+type OnTimeout<S, G extends keyof S, F = Shared<S, G>> =
+  | Direct<Omit<S, G>, F>
+  | ((data: DataOf<F>, to: To<Omit<S, G>, F>) => Exit);
 
 export interface RunTools {
   /** Aborted if `call` fails, exceeds `timeout`, or the state is left before `call` ends. */
@@ -46,7 +61,7 @@ export interface RunTools {
 
 /** A state name with its data. Checking `state` tells TypeScript which data exists. */
 export type SnapshotOf<S> = {
-  [K in keyof S]: Show<{ readonly state: K } & Readonly<DataOf<S[K]>>>;
+  [K in keyof S]: Show<{ readonly state: K } & Frozen<DataOf<S[K]>>>;
 }[keyof S];
 
 type FieldsAt<S, K> = K extends keyof S ? S[K] : never;
@@ -54,10 +69,13 @@ type FieldsAt<S, K> = K extends keyof S ? S[K] : never;
 /** The declared result. Without `result`, `onSuccess` gets an empty object. */
 type ResultAt<R, K extends keyof R> = R[K] extends Fields ? R[K] : {};
 
+/** Rejects a wrong `result`, such as `{ ok: bool }` without the call. */
+type OnlyFields<T> = T extends Fields ? unknown : Fields;
+
 /** Without `result`, nobody reads what `call` returns, so it can be anything. */
 type AnyUnlessDeclared<T> = T extends Fields ? never : unknown;
 
-export interface MachineConfig<S, E, R> {
+export interface MachineConfig<S, E, R, D> {
   /** What the outside can send, with its payload. */
   events: E;
   /** A state with neither `on` nor `run` is final. */
@@ -69,8 +87,8 @@ export interface MachineConfig<S, E, R> {
       run?: {
         /**
          * Where to go if `call` throws, times out, or returns something that does not fit
-         * `result`, or if `onSuccess` throws. The checker runs this, so it must be synchronous and pure. Going to the same
-         * state runs `call` again.
+         * `result`, or if `onSuccess` throws. `reason` is "timeout" if `call` exceeded `timeout`,
+         * else "error". Must be synchronous and pure. Going to the same state runs `call` again.
          */
         onError: OnError<S, S[K]>;
         /** Milliseconds, for `call` and for each cleanup. At most 2,147,483,647 (24 days). */
@@ -87,27 +105,48 @@ export interface MachineConfig<S, E, R> {
          * The fields of the result that `onSuccess` uses. The runtime checks them, and the checker
          * tries their values. Leave it out if `onSuccess` needs no result.
          */
-        result?: R[K];
+        result?: R[K] & OnlyFields<R[K]>;
         /** Outside code. The checker never runs it. */
         call: (
-          data: Readonly<DataOf<FieldsAt<S, K>>>,
+          data: Frozen<DataOf<FieldsAt<S, K>>>,
           tools: RunTools,
-        ) => Promise<Readonly<DataOf<NoInfer<ResultAt<R, K>>>> | AnyUnlessDeclared<NoInfer<R[K]>>>;
+        ) => Promise<Frozen<DataOf<NoInfer<ResultAt<R, K>>>> | AnyUnlessDeclared<NoInfer<R[K]>>>;
         /** Where to go with the result. Works like an event handler, but must return `to.x()`. */
         onSuccess: OnSuccess<S, FieldsAt<S, K>, NoInfer<ResultAt<R, K>>>;
       };
     };
   };
   initial: { [K in keyof S]: Show<{ state: K } & DataOf<S[K]>> }[keyof S];
+  /**
+   * Time limits over one or more states. The clock starts when the machine enters one of
+   * `states`, runs on while it moves between them, and stops when it leaves them.
+   */
+  deadlines?: {
+    [N in keyof D]: {
+      states: readonly (D[N] & keyof S)[];
+      /** Milliseconds, at most 2,147,483,647 (24 days). */
+      ms: number;
+      /** Where to go when the time is over. Must leave `states`. Aborts a running `call`. */
+      onTimeout: OnTimeout<S, NoInfer<D[N]> & keyof S>;
+    };
+  };
   /** Rules that must be true in every reachable state. */
   always?: Record<string, (snapshot: SnapshotOf<S>) => boolean>;
-  /** `[from, [...goals]]`: each time the machine is in `from`, it must later reach a goal. */
+  /**
+   * `[from, [...goals]]`: each time the machine is in `from`, it must later reach a goal.
+   * `from` cannot be a goal.
+   */
   leadsTo?: Record<string, readonly [NoInfer<keyof S>, readonly NoInfer<keyof S>[]]>;
 }
 
+/** All keys, also if `T` is one of several shapes. There, `keyof` gives only the shared ones. */
+type KeysOf<T> = T extends unknown ? keyof T : never;
+
 /** One entry per event, so a union of event names cannot hide a missing payload. */
 type SendArgs<E> = {
-  [K in keyof E]: {} extends E[K] ? [type: K] : [type: K, payload: DataOf<E[K]>];
+  [K in keyof E]: [KeysOf<E[K]>] extends [never]
+    ? [type: K]
+    : [type: K, payload: DataOf<E[K]> & object];
 }[keyof E];
 
 export interface Running<S, E> {
@@ -116,14 +155,16 @@ export interface Running<S, E> {
    * Throws if the event or the handler is wrong. An event that a listener sends waits for its
    * turn, so errors of its handler go to `onFailure`.
    */
-  send(...event: SendArgs<E>): void;
+  // Not a method: TypeScript would accept a machine that lacks some of the events.
+  readonly send: (...event: SendArgs<E>) => void;
   /** Calls `listener` after each change. Returns a function that stops it. */
   subscribe(listener: (snapshot: SnapshotOf<S>) => Promise<void> | void): () => void;
   /** Aborts the running `call`, runs its `undo`, and ignores later events. Enters no state. */
   stop(): void;
 }
 
-export interface Machine<S = Record<string, Fields>, E = Record<string, Fields>> {
+/** `Machine` alone is any machine, for example to check a list of them. */
+export interface Machine<S = Record<string, Fields>, E = {}> {
   readonly definition: Definition;
   start(options?: StartOptions): Running<S, E>;
 }
@@ -135,24 +176,25 @@ export function machine<
   const S extends Record<string, Fields>,
   const E extends Record<string, Fields>,
   const R extends Record<string, unknown>,
->(config: MachineConfig<S, E, R>): Machine<S, E> {
+  const D extends Record<string, string>,
+>(config: MachineConfig<S, E, R, D>): Machine<S, E> {
   onlyPlainKeys("events", config.events);
   onlyPlainKeys("states", config.states);
+  onlyPlainKeys("deadlines", config.deadlines);
   onlyPlainKeys("always", config.always);
   onlyPlainKeys("leadsTo", config.leadsTo);
 
-  for (const [name, fields] of Object.entries(config.events)) onlyPlainKeys(name, fields);
+  for (const [name, fields] of Object.entries(config.events)) onlyPlainFields(name, fields);
 
   for (const [name, node] of Object.entries(config.states)) {
-    onlyPlainKeys(`${name}.data`, node.data);
+    onlyPlainFields(`${name}.data`, node.data);
     onlyPlainKeys(`${name}.on`, node.on);
-    onlyPlainKeys(`${name}.run.result`, node.run?.result);
+    onlyPlainFields(`${name}.run.result`, node.run?.result ?? {});
+    onlyTimes(`${name}.run.timeout`, node.run?.timeout);
 
-    const timeout = node.run?.timeout;
-
-    if (timeout !== undefined && !(timeout > 0 && timeout <= MAX_TIMEOUT)) {
-      throw new RangeError(`${name}.run.timeout: ${timeout} is not from 1 to ${MAX_TIMEOUT} ms`);
-    }
+    // JavaScript turns the key -1 into "-1", so a number, such as from an enum, never equals its name.
+    if (String(Number(name)) === name)
+      throw new Error(`State "${name}": a name cannot be a number`);
 
     if (Object.hasOwn(node.data, "state")) {
       throw new Error(`State "${name}": a field cannot be named "state"`);
@@ -164,14 +206,36 @@ export function machine<
   const to: Definition["to"] = Object.fromEntries(
     Object.keys(config.states).map((name) => [
       name,
-      (data?: Readonly<Record<string, Value>>) => (made[0] = exitTo(name, data)),
+      (data?: Readonly<Data>) => {
+        made[0] = name;
+
+        return exitTo(name, data);
+      },
     ]),
   );
 
   // The types above are for users. Inside, state names and data types are erased with `any`:
   // the snapshots are built from this same definition, so they have the types of S.
   const erased: any = config;
-  const definition: Definition = { ...erased, to, made };
+  const given: Definition = { ...erased, to, made };
+
+  for (const [name, { ms, states }] of Object.entries(given.deadlines ?? {})) {
+    onlyTimes(`deadlines.${name}.ms`, ms);
+    onlyStates(`deadlines.${name}`, states, given.states);
+
+    if (states.length === 0) throw new Error(`deadlines.${name}: has no states`);
+  }
+
+  for (const [rule, [from, goals]] of Object.entries(given.leadsTo ?? {})) {
+    onlyStates(`leadsTo.${rule}`, [from, ...goals], given.states);
+
+    if (goals.includes(from)) throw new Error(`leadsTo.${rule}: "${from}" cannot be its own goal`);
+  }
+
+  onlyStates("initial.state", [given.initial.state], given.states);
+
+  // Read now, so that later changes to a nested object of the caller do not get in.
+  const definition: Definition = { ...given, initial: initial(given).view };
 
   return {
     definition,
@@ -181,6 +245,32 @@ export function machine<
       return running;
     },
   };
+}
+
+function onlyStates<T>(where: string, names: readonly string[], states: Record<string, T>) {
+  for (const name of names) {
+    if (!Object.keys(states).includes(name)) {
+      throw new Error(`${where}: there is no state with the name ${JSON.stringify(name)}`);
+    }
+  }
+}
+
+function onlyTimes(where: string, ms: number | undefined) {
+  if (ms !== undefined && !(ms > 0 && ms <= MAX_TIMEOUT)) {
+    throw new RangeError(`${where}: ${ms} is not from 1 to ${MAX_TIMEOUT} ms`);
+  }
+}
+
+function onlyPlainFields(where: string, field: Field) {
+  if (!isNested(field)) {
+    if (field.kind === "nullable") onlyPlainFields(where, field.of);
+
+    return;
+  }
+
+  onlyPlainKeys(where, field);
+
+  for (const [key, inner] of Object.entries(field)) onlyPlainFields(`${where}.${key}`, inner);
 }
 
 /**

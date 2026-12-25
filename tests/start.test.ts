@@ -1,5 +1,5 @@
 import { expect, test, vi } from "vite-plus/test";
-import { bool, int, machine, type RunTools, text } from "../src/index.ts";
+import { bool, check, int, machine, nullable, num, type RunTools, text } from "../src/index.ts";
 
 interface Reply {
   ok: boolean;
@@ -178,7 +178,7 @@ test("enters the same state again to retry, with updated data", async () => {
             if (calls < 3) throw new Error("offline");
           },
           onSuccess: "ready",
-          onError: (loading, to) => {
+          onError: (loading, _, to) => {
             loading.tries += 1;
 
             return to.loading();
@@ -313,4 +313,218 @@ test("stop aborts the work and undoes it", async () => {
   await Promise.resolve();
   running.stop();
   await vi.waitFor(() => expect(log).toEqual(["aborted", "undone"]));
+});
+
+test("tells onError if the time was over", async () => {
+  const loader = (call: () => Promise<void>) =>
+    machine({
+      events: {},
+      initial: { state: "loading" },
+      states: {
+        loading: {
+          data: {},
+          run: {
+            timeout: 20,
+            call,
+            onSuccess: "ready",
+            onError: (_, reason, to) => to.failed({ reason }),
+          },
+        },
+        ready: { data: {} },
+        failed: { data: { reason: text() } },
+      },
+    }).start({ onFailure: () => {} });
+
+  const slow = loader(() => new Promise(() => {}));
+  const broken = loader(() => Promise.reject(new DOMException("no reply", "TimeoutError")));
+
+  await vi.waitFor(() => expect(slow.current).toEqual({ state: "failed", reason: "timeout" }));
+  await vi.waitFor(() => expect(broken.current).toEqual({ state: "failed", reason: "error" }));
+});
+
+test("handlers change nested data directly, and nobody else sees or changes it", async () => {
+  const place = { name: text(), at: { lat: num(), lng: num() } };
+
+  const map = machine({
+    events: { PICK: { place: nullable(place) }, NORTH: {}, SAVE: {} },
+    initial: { state: "open", place: null },
+    states: {
+      open: {
+        data: { place: nullable(place) },
+        on: {
+          PICK: (data, { place }) => {
+            data.place = place;
+          },
+          NORTH: ({ place }) => {
+            if (place) place.at.lat += 0.5;
+          },
+          SAVE: "saving",
+        },
+      },
+      saving: {
+        data: { place: nullable(place) },
+        run: {
+          result: { place: nullable(place) },
+          call: async () => JSON.parse('{ "place": { "name": "Busan", "at": { "lat": "35" } } }'),
+          onSuccess: "open",
+          onError: "open",
+        },
+      },
+    },
+  });
+
+  const errors: string[] = [];
+  const running = map.start({ onFailure: (error) => void errors.push(error.message) });
+  const seoul = { name: "Seoul", at: { lat: 37.5, lng: 127 }, extra: 1 };
+  let changes = 0;
+
+  running.subscribe(() => void (changes += 1));
+  running.send("PICK", { place: seoul });
+
+  const before = running.current;
+
+  running.send("PICK", { place: { ...seoul, at: { ...seoul.at } } });
+  expect(changes).toBe(1);
+
+  seoul.at.lat = 0;
+  running.send("NORTH");
+  expect(before).toEqual({
+    state: "open",
+    place: { name: "Seoul", at: { lat: 37.5, lng: 127 } },
+  });
+  expect(running.current).toMatchObject({ place: { at: { lat: 38 } } });
+  expect(Object.isFrozen(Object(running.current).place.at)).toBe(true);
+  expect(() =>
+    running.send("PICK", { place: { name: "", at: { lat: Number.NaN, lng: 0 } } }),
+  ).toThrow("PICK.place.at.lat = NaN is outside its type");
+
+  running.send("SAVE");
+  await vi.waitFor(() =>
+    expect(errors).toEqual(["saving.result.place.at.lat = 35 is outside its type"]),
+  );
+  running.send("PICK", { place: null });
+  await vi.waitFor(() => expect(running.current).toEqual({ state: "open", place: null }));
+});
+
+test("a deadline runs on between its states, starts again after they are left, and aborts", async () => {
+  vi.useFakeTimers();
+
+  try {
+    const log: string[] = [];
+
+    const start = machine({
+      events: { LEAVE: {}, ENTER: {} },
+      initial: { state: "asking", tries: 0 },
+      states: {
+        asking: {
+          data: { tries: int(0, 9) },
+          run: {
+            call: async (_, { undo, signal }) => {
+              undo(() => void log.push("undone"));
+              signal.addEventListener("abort", () => log.push("aborted"));
+              await new Promise((resolve) => setTimeout(resolve, 30));
+            },
+            onSuccess: "waiting",
+            onError: "asking",
+          },
+          on: { LEAVE: "resting" },
+        },
+        waiting: {
+          data: { tries: int(0, 9) },
+          run: {
+            call: () => new Promise<void>((resolve) => void setTimeout(resolve, 30)),
+            onSuccess: (data, _, to) => {
+              data.tries += 1;
+
+              return to.asking();
+            },
+            onError: "asking",
+          },
+        },
+        resting: { data: { tries: int(0, 9) }, on: { ENTER: "asking" } },
+        late: { data: { tries: int(0, 9) } },
+      },
+      deadlines: {
+        agree: {
+          states: ["asking", "waiting"],
+          ms: 80,
+          onTimeout: (data, to) => {
+            data.tries += 5;
+
+            return to.late();
+          },
+        },
+      },
+    });
+
+    const running = start.start();
+
+    await vi.advanceTimersByTimeAsync(70);
+    expect(running.current).toEqual({ state: "asking", tries: 1 });
+    running.send("LEAVE");
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(running.current.state).toBe("resting");
+    log.length = 0;
+    running.send("ENTER");
+    await vi.advanceTimersByTimeAsync(79);
+    expect(running.current).toEqual({ state: "asking", tries: 2 });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(running.current).toEqual({ state: "late", tries: 7 });
+    expect(log).toEqual(["aborted", "undone"]);
+
+    vi.clearAllTimers();
+    start.start().stop();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a deadline ends retries that never wait, although they hold up all timers", async () => {
+  const loader = machine({
+    events: {},
+    initial: { state: "loading" },
+    states: {
+      loading: {
+        data: {},
+        run: {
+          call: () => Promise.reject(new Error("offline")),
+          onSuccess: "ready",
+          onError: "loading",
+        },
+      },
+      ready: { data: {} },
+      late: { data: {} },
+    },
+    deadlines: { load: { states: ["loading"], ms: 20, onTimeout: "late" } },
+    leadsTo: { ends: ["loading", ["ready", "late"]] },
+  });
+
+  expect(check(loader).status).toBe("pass");
+
+  const running = loader.start({ onFailure: () => {} });
+
+  await vi.waitFor(() => expect(running.current.state).toBe("late"));
+});
+
+test("a call does not start if its deadline is over", async () => {
+  const charge = vi.fn(async () => {});
+
+  const running = machine({
+    events: {},
+    initial: { state: "paying" },
+    states: {
+      paying: { data: {}, run: { call: charge, onSuccess: "paid", onError: "late" } },
+      paid: { data: {} },
+      late: { data: {} },
+    },
+    deadlines: { pay: { states: ["paying"], ms: 5, onTimeout: "late" } },
+  }).start();
+
+  const end = performance.now() + 10;
+
+  while (performance.now() < end); // The app is busy.
+
+  await vi.waitFor(() => expect(running.current.state).toBe("late"));
+  expect(charge).not.toHaveBeenCalled();
 });

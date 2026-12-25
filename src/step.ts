@@ -1,9 +1,18 @@
 // What one step does. The runtime and the checker both use these functions, so they cannot
 // disagree about a transition.
 
-import { type Fields, fits, type Value } from "./fields.ts";
+import {
+  copyData,
+  type Data,
+  type Fields,
+  freeze,
+  isObject,
+  readFields,
+  readObject,
+} from "./fields.ts";
 
-export type Data = Record<string, Value>;
+/** Why a `call` did not succeed. */
+export type Reason = "timeout" | "error";
 
 /** Shared by all copies of this module: the CLI can load a machine that uses another copy. */
 const EXIT = Symbol.for("veristate.exit");
@@ -28,7 +37,7 @@ type ToMap = Readonly<Record<string, (data?: Readonly<Data>) => Exit>>;
 export interface RunNode {
   readonly result?: Fields;
   readonly onSuccess: string | ((data: Data, result: Data, to: ToMap) => Exit);
-  readonly onError: string | ((data: Data, to: ToMap) => Exit);
+  readonly onError: string | ((data: Data, reason: Reason, to: ToMap) => Exit);
   readonly timeout?: number;
   readonly call: (
     data: Readonly<Data>,
@@ -44,18 +53,25 @@ export interface StateNode {
   readonly run?: RunNode;
 }
 
+export interface Deadline {
+  readonly states: readonly string[];
+  readonly ms: number;
+  readonly onTimeout: string | ((data: Data, to: ToMap) => Exit);
+}
+
 export interface Definition {
   readonly events: Readonly<Record<string, Fields>>;
   readonly states: Readonly<Record<string, StateNode>>;
   readonly initial: Readonly<Data> & { readonly state: string };
+  readonly deadlines?: Readonly<Record<string, Deadline>>;
   readonly always?: Readonly<Record<string, (snapshot: View) => boolean>>;
   readonly leadsTo?: Readonly<Record<string, readonly [string, readonly string[]]>>;
   readonly to: ToMap;
-  /** The last exit that `to` made. Finds a forgotten `return`. */
-  readonly made: Exit[];
+  /** The target of the last exit that `to` made. Finds a forgotten `return`. */
+  readonly made: string[];
 }
 
-/** What users see: the state name and its data, frozen. */
+/** What users see: the state name and its data, frozen at every depth. */
 export type View = Readonly<Data> & { readonly state: string };
 
 export interface Snapshot {
@@ -100,7 +116,8 @@ export function send(
   if (exit) return enter(def, exit.target, draft, exit.data);
 
   const next = enter(def, state, draft);
-  const changed = Object.keys(next.view).some((key) => next.view[key] !== snap.view[key]);
+  // Both have the fields in the declared order, so equal data gives equal text.
+  const changed = JSON.stringify(next.view) !== JSON.stringify(snap.view);
 
   return changed ? { view: next.view, running: snap.running, entered: false } : undefined;
 }
@@ -111,15 +128,15 @@ export function readEvent(def: Definition, type: string, payload: Readonly<Data>
 
   if (!fields) throw new TypeError(`Unknown event "${type}"`);
 
-  return read(fields, (key) => payload[key], type);
+  return readObject(fields, payload, type);
 }
 
 /** Checks what `call` returned. It is outside code, so the result can be anything. */
 export function readResult(def: Definition, state: string, result: Readonly<Data>): Data {
-  // `Object` turns null and undefined into {}, so the error names the missing field.
-  const source = Object(result);
+  const fields = nodeOf(def, state).run?.result ?? {};
 
-  return read(nodeOf(def, state).run?.result ?? {}, (key) => source[key], `${state}.result`);
+  // Without an object, the error names the first missing field.
+  return readObject(fields, isObject(result) ? result : {}, `${state}.result`);
 }
 
 /** Applies `onSuccess`. */
@@ -130,15 +147,34 @@ export function succeed(def: Definition, snap: Snapshot, result: Data): Snapshot
     ? (data: Data) => onSuccess(data, result, def.to)
     : onSuccess;
 
-  return finish(def, snap, "onSuccess", handler);
+  return finish(def, snap, `${snap.view.state}.onSuccess`, handler);
 }
 
 /** Applies `onError`. */
-export function fail(def: Definition, snap: Snapshot): Snapshot {
+export function fail(def: Definition, snap: Snapshot, reason: Reason): Snapshot {
   const { onError } = runOf(def, snap);
-  const handler = isHandler(onError) ? (data: Data) => onError(data, def.to) : onError;
+  const handler = isHandler(onError) ? (data: Data) => onError(data, reason, def.to) : onError;
 
-  return finish(def, snap, "onError", handler);
+  return finish(def, snap, `${snap.view.state}.onError`, handler);
+}
+
+/** The deadlines whose clock runs in this state. */
+export function deadlinesIn(def: Definition, state: string): [name: string, deadline: Deadline][] {
+  return Object.entries(def.deadlines ?? {}).filter(([, { states }]) => states.includes(state));
+}
+
+/** Applies `onTimeout` of a deadline. */
+export function expire(def: Definition, snap: Snapshot, name: string, deadline: Deadline) {
+  const { states, onTimeout } = deadline;
+  const handler = isHandler(onTimeout) ? (data: Data) => onTimeout(data, def.to) : onTimeout;
+  const next = finish(def, snap, `${name}.onTimeout`, handler);
+
+  // The clock has ended, so nothing would limit the time in this state any more.
+  if (states.includes(next.view.state)) {
+    throw new TypeError(`${name}.onTimeout: "${next.view.state}" is in the same deadline`);
+  }
+
+  return next;
 }
 
 function runOf(def: Definition, { view }: Snapshot): RunNode {
@@ -149,17 +185,16 @@ function runOf(def: Definition, { view }: Snapshot): RunNode {
   return run;
 }
 
-/** Unlike an event handler, these must say where to go: `call` is over, so nothing else would. */
+/** Unlike an event handler, these must say where to go: nothing else would. */
 function finish(
   def: Definition,
   { view }: Snapshot,
-  name: string,
+  where: string,
   handler: string | ((data: Data) => Exit),
 ): Snapshot {
   if (!isHandler(handler)) return enter(def, handler, view);
 
   const draft = copy(view);
-  const where = `${view.state}.${name}`;
   const exit = decide(def, where, () => handler(draft));
 
   if (!exit) throw new TypeError(`${where}: must return to.someState()`);
@@ -169,9 +204,9 @@ function finish(
 
 /** The data without the state name. Handlers write to it, so one that throws changes nothing. */
 export function copy(view: View): Data {
-  const { state: _, ...data }: Data = view;
+  const { state: _, ...data }: Readonly<Data> = view;
 
-  return data;
+  return copyData(data);
 }
 
 function decide(def: Definition, where: string, handler: () => Exit | void): Exit | undefined {
@@ -186,8 +221,7 @@ function decide(def: Definition, where: string, handler: () => Exit | void): Exi
     throw new TypeError(`${where}: must be synchronous and return to.someState() or nothing`);
   }
 
-  if (forgotten)
-    throw new TypeError(`${where}: to.${forgotten.target}() was called but not returned`);
+  if (forgotten) throw new TypeError(`${where}: to.${forgotten}() was called but not returned`);
 
   return undefined;
 }
@@ -200,6 +234,11 @@ function enter(
 ): Snapshot {
   const node = nodeOf(def, state);
 
+  // A string has fields too, such as `length`.
+  if (extra !== undefined && !isObject(extra)) {
+    throw new TypeError(`to.${state}(): the data must be an object`);
+  }
+
   // Plain reads, because the fields of a class such as URL or Response are not its own keys.
   const pick = (key: string) => {
     const value = extra?.[key];
@@ -208,28 +247,14 @@ function enter(
     return value === undefined ? source[key] : value;
   };
 
-  const data = read(node.data, pick, state);
+  const data = readFields(node.data, pick, state);
 
   return {
-    view: Object.freeze({ state, ...data }),
-    running: node.run !== undefined,
+    view: freeze({ state, ...data }),
+    // Not `!== undefined`: JavaScript can say `run: enabled && {...}`.
+    running: Boolean(node.run),
     entered: true,
   };
-}
-
-function read(fields: Fields, get: (key: string) => Value | undefined, where: string): Data {
-  const values = Object.entries(fields).map(([key, field]): [string, Value] => {
-    const value = get(key);
-
-    if (value === undefined || !fits(field, value)) {
-      throw new RangeError(`${where}.${key} = ${String(value)} is outside its type`);
-    }
-
-    // -0 and 0 must be one state.
-    return [key, value === 0 ? 0 : value];
-  });
-
-  return Object.fromEntries(values);
 }
 
 /** Anything can be thrown, even a value that has no string form. */

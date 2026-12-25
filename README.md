@@ -99,9 +99,12 @@ to stay. `"x"` is short for `(_, __, to) => to.x()`. Handlers must be synchronou
   `result` out if `onSuccess` needs nothing from `call`.
 - `onSuccess` works like an event handler: `(data, result, to)`. It can change the data, but must
   return `to.x()`. Going to the same state runs `call` again.
-- `onError` is required. It gets `(data, to)`, and works like `onSuccess`. The machine uses it if
-  `call` throws, exceeds `timeout` or returns something that does not fit `result`, and also if
-  `onSuccess` throws.
+- `onError` is required. It gets `(data, reason, to)`, and works like `onSuccess`. The machine uses
+  it if `call` throws, exceeds `timeout` or returns something that does not fit `result`, and also
+  if `onSuccess` throws. `reason` is `"timeout"` if `call` exceeded `timeout`, else `"error"`. Put a
+  failure that you expect, such as "cancelled", in `result`.
+- `timeout` counts until the machine sees the result. If other code blocks the app at that moment, a
+  result that came in time can be too late.
 - `signal` is aborted if the state is left before `call` ends, or if `call` fails. A late result is
   ignored.
 - `undo(cleanup)` registers cleanup, such as `undo(() => file.close())`, that can use the local
@@ -133,7 +136,7 @@ sending: {
       data.tries = 0;
       return data.sent === 5 ? to.done() : to.sending();
     },
-    onError: (data, to) => {
+    onError: (data, _, to) => {
       if (data.tries >= 3) return to.failed();
       data.tries += 1;
       return to.sending();
@@ -144,6 +147,29 @@ sending: {
 
 `result` has one shape. If a rejected login has no token, return `""` for it.
 
+## Deadlines
+
+`timeout` limits one `call`. A deadline limits the time in one or more states:
+
+```ts
+deadlines: {
+  start: {
+    states: ["signingIn", "waiting", "loading"],
+    ms: 15_000,
+    onTimeout: (data, to) => to.failed(), // or "failed"
+  },
+},
+```
+
+The clock starts when the machine enters one of `states`. It runs on while the machine moves between
+them, also if it enters the same one again, and stops when it leaves them. `onTimeout` must leave
+them. Like an event, it aborts a running `call` and does not wait for `undo`.
+
+With one state, this is a plain timer: "show the message for 3 seconds".
+
+The checker has no clock. It assumes that the time can be over in any of `states`, and that nothing
+stays in them forever.
+
 ## Fields
 
 | Field                      | Runtime allows             | Checker tries                 |
@@ -152,25 +178,42 @@ sending: {
 | `int(min, max, { check })` | whole numbers in the range | `check`, or the whole range¹  |
 | `oneOf("a", "b")`          | these strings              | all of them                   |
 | `text({ check })`          | any string                 | `check`, or `""` and `"text"` |
+| `num({ check })`           | any finite number          | `check`, or `0` and `1.5`     |
+| `nullable(field)`          | `null`, or the field       | `null`, and all of the field  |
+| `{ a: field, b: field }`   | an object                  | every combination             |
 
-A field cannot be named `state`, or have a name that every object has, such as `constructor`.
+Objects can be nested. Handlers change them directly at every depth:
+
+```ts
+data: { city: nullable({ name: text(), at: { lat: num(), lng: num() } }) },
+// in a handler
+if (data.city) data.city.at.lat += 0.5;
+data.city = null;
+```
+
+A state name cannot be a number. A field of a state cannot be named `state`. No name can be one that
+every object has, such as `constructor`.
 
 ¹ A range with more than 1,000 values needs `check` if an event or a `result` can give the value.
 
 ## What PASS means
 
-Every state that the machine can reach with the tested values follows the rules.
+Every state that the machine can reach with the tested values follows the rules. If not, you get one
+failure for each broken rule, with the shortest steps to it. A handler that throws breaks the rule
+"no errors". Fix that one first: the checker cannot go on from that step, so it can miss what comes
+after it.
 
 - `always`: the rule is true in each state.
 - `leadsTo: { name: ["from", ["goal"]] }`: the machine cannot rest or loop forever between `from`
   and a goal. Events may never come, and may also come forever.
+  `from` cannot be a goal.
 
 PASS does not cover:
 
 - **Untested values.** The output lists each field that was only sampled.
 - **The code inside `call`.** The checker never runs it. It tries every result that `result` allows.
   Test `call` in the usual way.
-- **A `call` or cleanup that never ends**, if there is no `timeout`. The output says so.
+- **A `call` or cleanup that never ends**, if there is no `timeout` or deadline. The output says so.
 - **A listener that answers every change with a new event.** It can keep `call` from starting.
 
 Exit codes: 0 all pass, 1 a rule fails, 2 the check could not finish.

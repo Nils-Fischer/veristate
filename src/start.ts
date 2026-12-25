@@ -1,12 +1,16 @@
 // Runs a machine: a queue of steps, the listeners, and the async `call` of each state.
 
+import type { Data } from "./fields.ts";
 import {
-  type Data,
+  type Deadline,
   type Definition,
+  type Reason,
   type RunNode,
   type Snapshot,
   type View,
   copy,
+  deadlinesIn,
+  expire,
   fail,
   initial,
   nodeOf,
@@ -27,6 +31,13 @@ export interface StartOptions {
 
 type Cleanup = () => Promise<void> | void;
 
+interface Clock {
+  readonly timer: ReturnType<typeof setTimeout>;
+  /** Infinity after the time was over: it starts again when the machine leaves the states. */
+  end: number;
+  readonly deadline: Deadline;
+}
+
 type Listener = (view: View) => Promise<void> | void;
 
 export function start(def: Definition, options: StartOptions = {}) {
@@ -36,6 +47,7 @@ export function start(def: Definition, options: StartOptions = {}) {
   let stopped = false;
   let snap = initial(def);
   let leave: (() => void) | undefined;
+  const clocks = new Map<string, Clock>();
 
   const report = (error: Error, state = snap.view.state) => {
     if (!options.onFailure) return console.error(error);
@@ -56,7 +68,7 @@ export function start(def: Definition, options: StartOptions = {}) {
 
     draining = true;
 
-    for (let next = queue.shift(); next; next = queue.shift()) {
+    for (let next = takeStep(); next; next = takeStep()) {
       try {
         const result = stopped ? undefined : next();
 
@@ -68,6 +80,26 @@ export function start(def: Definition, options: StartOptions = {}) {
     }
 
     draining = false;
+  };
+
+  /**
+   * A deadline that is over comes first. Its timer can be late: code that never waits, such as a
+   * `call` that fails at once and is tried again, holds up all timers.
+   */
+  const takeStep = () => {
+    const [first] = [...clocks].sort(([, a], [, b]) => a.end - b.end);
+
+    if (!first || performance.now() < first[1].end) return queue.shift();
+
+    return () => timeUp(...first);
+  };
+
+  const timeUp = (name: string, clock: Clock) => {
+    if (clocks.get(name) !== clock || clock.end === Infinity) return undefined;
+
+    clock.end = Infinity;
+
+    return expire(def, snap, name, clock.deadline);
   };
 
   const commit = (next: Snapshot) => {
@@ -86,7 +118,36 @@ export function start(def: Definition, options: StartOptions = {}) {
     }
   };
 
+  /** A clock runs on while the machine moves between the states of its deadline. */
+  const setClocks = () => {
+    const deadlines = new Map(deadlinesIn(def, snap.view.state));
+
+    for (const [name, clock] of clocks) {
+      if (deadlines.has(name)) continue;
+
+      clearTimeout(clock.timer);
+      clocks.delete(name);
+    }
+
+    for (const [name, deadline] of deadlines) {
+      if (!clocks.has(name)) clocks.set(name, startClock(name, deadline));
+    }
+  };
+
+  const startClock = (name: string, deadline: Deadline) => {
+    const clock: Clock = {
+      timer: setTimeout(() => enqueue(() => timeUp(name, clock)), deadline.ms),
+      end: performance.now() + deadline.ms,
+      deadline,
+    };
+
+    return clock;
+  };
+
   const launch = () => {
+    // First, because an abort listener can take time, and the machine is in the new state already.
+    setClocks();
+
     const leaveOld = leave;
     leave = undefined;
     leaveOld?.();
@@ -107,7 +168,7 @@ export function start(def: Definition, options: StartOptions = {}) {
 
     const cleanUp = async (cleanup: Cleanup) => {
       try {
-        await limit(Promise.resolve(cleanup()), run.timeout, `${view.state}: cleanup`);
+        await limit(cleanup, run.timeout, `${view.state}: cleanup`);
       } catch (error) {
         report(toError(error), view.state);
       }
@@ -138,36 +199,47 @@ export function start(def: Definition, options: StartOptions = {}) {
 
     const isLeft = () => phase === "left";
 
-    const recover = async (error: Error) => {
+    const recover = async (error: Error, reason: Reason) => {
       if (isLeft()) return;
 
       phase = "failed";
-      report(error, view.state);
 
-      // Before the abort, so that cleanup from an abort listener runs after these.
+      // First, so that cleanup from `onFailure` or an abort listener runs after these.
       const cleaned = unwind();
+      report(error, view.state);
       abort.abort();
       await cleaned;
 
       if (isLeft()) return;
 
-      enqueue(() => (isLeft() ? undefined : fail(def, snap)));
+      enqueue(() => (isLeft() ? undefined : fail(def, snap, reason)));
     };
 
     const work = async () => {
       // An event in the same tick can still leave the state before `call` starts.
       await Promise.resolve();
 
+      // A deadline can be over by now. Its step must come first, or `call` starts for nothing.
+      enqueue(() => undefined);
+
       if (isLeft()) return;
 
       let result: Data;
+      let late = false;
 
       try {
-        const pending = run.call(copy(view), { signal: abort.signal, undo });
-        const raw = await limit(pending, run.timeout, `${view.state}: call`, abort.signal);
+        const raw = await limit(
+          () => run.call(copy(view), { signal: abort.signal, undo }),
+          run.timeout,
+          `${view.state}: call`,
+          { signal: abort.signal, onLate: () => (late = true) },
+        );
+
+        if (isLeft()) return;
+
         result = readResult(def, view.state, raw);
       } catch (error) {
-        return recover(toError(error));
+        return recover(toError(error), late ? "timeout" : "error");
       }
 
       let broken: Error | undefined;
@@ -188,7 +260,7 @@ export function start(def: Definition, options: StartOptions = {}) {
         }
       });
 
-      if (broken) await recover(broken);
+      if (broken) await recover(broken, "error");
     };
 
     void work();
@@ -243,6 +315,10 @@ export function start(def: Definition, options: StartOptions = {}) {
       leave?.();
       leave = undefined;
       listeners.clear();
+
+      for (const { timer } of clocks.values()) clearTimeout(timer);
+
+      clocks.clear();
     },
   };
 }
@@ -262,22 +338,44 @@ function observe(callback: () => Promise<void> | void, onError: (error: Error) =
 
 /** `signal` stops the clock, so that a call nobody waits for does not keep the process alive. */
 async function limit<T>(
-  work: Promise<T>,
+  work: () => Promise<T> | T,
   ms: number | undefined,
   what: string,
-  signal?: AbortSignal,
+  { signal, onLate }: { signal?: AbortSignal; onLate?: () => void } = {},
 ): Promise<T> {
-  if (ms === undefined || signal?.aborted) return work;
+  if (ms === undefined) return work();
 
+  const end = performance.now() + ms;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
+  const tooLate = (cause?: Error) => {
+    onLate?.();
+
+    return new Error(`${what} took longer than ${ms} ms`, { cause });
+  };
+
+  // Code that never waits holds up the timer, so look at the time when the work ends.
+  const inTime = async () => {
+    let result: T;
+
+    try {
+      result = await work();
+    } catch (error) {
+      throw performance.now() > end ? tooLate(toError(error)) : error;
+    }
+
+    if (performance.now() > end) throw tooLate();
+
+    return result;
+  };
+
   const late = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`${what} took longer than ${ms} ms`)), ms);
+    timer = setTimeout(() => reject(tooLate()), ms);
     signal?.addEventListener("abort", () => clearTimeout(timer), { once: true });
   });
 
   try {
-    return await Promise.race([work, late]);
+    return await Promise.race([inTime(), late]);
   } finally {
     clearTimeout(timer);
   }
