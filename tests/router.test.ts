@@ -1,6 +1,6 @@
 import { expect, test, vi } from "vite-plus/test";
 import { createApp, type Services } from "../examples/apps/router.ts";
-import { bool, check, int, machine, nullable, oneOf, text } from "../src/index.ts";
+import { bool, check, int, machine, match, nullable, oneOf, text } from "../src/index.ts";
 
 /** Services that remember what the person has done, as a server would. */
 const open = (changes: Partial<Services> = {}) => {
@@ -365,4 +365,29 @@ test("lets the rules of a part see only its own data, and what came since it sta
       },
     ],
   });
+});
+
+test("turns the states of an app into routes", async () => {
+  const { app, reach } = open();
+
+  const route = () =>
+    match(app.current, {
+      checking: () => "/loading",
+      failed: () => "/error",
+      onboarding: () => "/onboarding",
+      "onboarding.details": ({ name }) => `/onboarding/${name}`,
+      paywall: () => "/paywall",
+      home: () => "/",
+      upgrade: () => "/paywall",
+    });
+
+  expect(route()).toBe("/loading");
+  await reach("onboarding.intro");
+  expect(route()).toBe("/onboarding");
+  app.send("NEXT");
+  app.send("NAME", { name: "Ada" });
+  expect(route()).toBe("/onboarding/Ada");
+  app.send("NEXT");
+  await reach("paywall.offer");
+  expect(route()).toBe("/paywall");
 });

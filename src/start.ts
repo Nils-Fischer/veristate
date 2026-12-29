@@ -41,10 +41,21 @@ interface Clock {
 
 type Listener = (view: View) => Promise<void> | void;
 
-export function start(def: Definition, options: StartOptions = {}) {
+export function start(def: Definition, options?: StartOptions) {
+  const running = prepare(def, options);
+  running.begin();
+
+  return running;
+}
+
+/** A machine that takes events, but does no work until `begin`: no `call` and no clock runs. */
+export function prepare(def: Definition, options: StartOptions = {}) {
   const listeners = new Set<Listener>();
   const queue: (() => Snapshot | undefined)[] = [];
   let draining = false;
+  let begun = false;
+  /** What `onError` gets if `pause` cuts the `call` off. Nothing before the `call` starts. */
+  let unsettled: Reason | undefined;
   let stopped = false;
   let snap = initial(def);
   let leave: (() => void) | undefined;
@@ -106,7 +117,11 @@ export function start(def: Definition, options: StartOptions = {}) {
   const commit = (next: Snapshot) => {
     snap = next;
 
-    if (next.entered) launch();
+    if (next.entered) {
+      unsettled = undefined;
+
+      if (begun) launch();
+    }
 
     // A copy: a listener can subscribe or unsubscribe during the loop.
     for (const listener of new Set(listeners)) {
@@ -153,8 +168,8 @@ export function start(def: Definition, options: StartOptions = {}) {
     leave = undefined;
     leaveOld?.();
 
-    // An abort listener can call stop().
-    if (stopped) return;
+    // An abort listener can stop or pause the machine, and also begin it again.
+    if (stopped || !begun || leave) return;
 
     const { run } = nodeOf(def, snap.view.state);
 
@@ -204,6 +219,7 @@ export function start(def: Definition, options: StartOptions = {}) {
       if (isLeft()) return;
 
       phase = "failed";
+      unsettled = reason;
 
       // First, so that cleanup from `onFailure` or an abort listener runs after these.
       const cleaned = unwind();
@@ -227,6 +243,7 @@ export function start(def: Definition, options: StartOptions = {}) {
 
       let result: Data;
       let late = false;
+      unsettled = "error";
 
       try {
         const raw = await limit(
@@ -279,9 +296,33 @@ export function start(def: Definition, options: StartOptions = {}) {
     };
   };
 
-  launch();
+  const halt = () => {
+    for (const { timer } of clocks.values()) clearTimeout(timer);
+
+    clocks.clear();
+
+    const leaveOld = leave;
+    leave = undefined;
+    leaveOld?.();
+  };
 
   return {
+    begin() {
+      if (begun || stopped) return;
+
+      begun = true;
+
+      // `pause` cut the `call` off, so nobody knows what it did. That is what `onError` is for.
+      if (!unsettled) return launch();
+
+      // A step that waits in the queue can still leave the state first.
+      enqueue(() => (begun && unsettled ? fail(def, snap, unsettled) : undefined));
+    },
+    /** Aborts the running `call` and stops the clocks. Keeps the state and the listeners. */
+    pause() {
+      begun = false;
+      halt();
+    },
     get current() {
       return snap.view;
     },
@@ -318,13 +359,8 @@ export function start(def: Definition, options: StartOptions = {}) {
     },
     stop() {
       stopped = true;
-      leave?.();
-      leave = undefined;
+      halt();
       listeners.clear();
-
-      for (const { timer } of clocks.values()) clearTimeout(timer);
-
-      clocks.clear();
     },
   };
 }

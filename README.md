@@ -87,6 +87,77 @@ uses TypeScript syntax that Node cannot load, such as `enum`.
 
 `examples/checkout.ts` has a safer version, for a bank that can lose its reply.
 
+## React
+
+`veristate/react` has two hooks. They need React 19 or later. The rest of the library does not need React.
+
+```tsx
+import { match } from "veristate";
+import { useMachine, useSnapshot } from "veristate/react";
+
+function Checkout() {
+  const running = useMachine(() => createCheckout(services));
+  const snapshot = useSnapshot(running);
+
+  return match(snapshot, {
+    cart: () => <Cart onPay={(amount) => running.send("PAY", { amount })} />,
+    paying: ({ amount }) => <Spinner label={`Paying ${amount}`} />,
+    needsSupport: () => <Support />,
+    paid: ({ receipt }) => <Receipt id={receipt} />,
+  });
+}
+```
+
+- `useMachine(create, options?)` runs the machine as long as the component is mounted. The first
+  `call` waits until then, so StrictMode and server rendering do no work twice. React can call
+  `create` more than once, so it must only make the machine. New values of `create` and `options`
+  have no effect.
+- While `<Activity>` hides the component, the machine is paused: it keeps its state and takes
+  events, but no `call` or deadline runs. If that cuts a `call` off, the machine uses `onError` when
+  the component shows again, because the work may have had an effect. Deadlines start again.
+- `useSnapshot(running)` returns the current snapshot and renders again on each change.
+
+To use one machine in many components, put `running` in a context of your own.
+
+## One result for each state
+
+`match` turns a snapshot into a value, such as a route, a label or an element. It needs no React.
+
+```ts
+const route = match(app.current, {
+  onboarding: () => "/onboarding", // all states of this part
+  "home.settings": () => "/settings",
+  home: () => "/", // the other states of `home`
+});
+```
+
+A key is a state or a group: the start of a state name, up to a dot. The most specific key wins. Each
+function gets the snapshots that its key covers, with their data. If you leave out a state,
+TypeScript reports it. So a key for a group also takes the states that you add to it later: list the
+states if you want to hear about new ones.
+
+## Other frameworks
+
+A running machine has `current` and `subscribe`. That is all that a framework needs:
+
+```ts
+// Svelte
+const snapshot = readable(running.current, (set) => {
+  set(running.current);
+  return running.subscribe(set);
+});
+
+// Vue
+const snapshot = shallowRef(running.current);
+onScopeDispose(running.subscribe((next) => void (snapshot.value = next)));
+
+// Solid
+const [snapshot, setSnapshot] = createSignal(running.current);
+onCleanup(running.subscribe((next) => void setSnapshot(() => next)));
+```
+
+Call `running.stop()` when the component goes away, if the component started the machine.
+
 ## Handlers
 
 A handler gets a copy of the state's data. Change it directly. Return `to.x()` to move, or nothing

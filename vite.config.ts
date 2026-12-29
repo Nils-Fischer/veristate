@@ -9,7 +9,7 @@ const local = existsSync(localConfig)
 
 export default defineConfig({
   pack: {
-    entry: ["src/index.ts", "src/cli.ts"],
+    entry: ["src/index.ts", "src/react.ts", "src/cli.ts"],
     deps: {
       // tsdown <0.23 compatibility: resolve external dependency subpaths.
       // Remove to preserve subpath imports as written (the new default).

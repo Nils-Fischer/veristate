@@ -5,6 +5,7 @@ import {
   int,
   type Machine,
   machine,
+  match,
   nullable,
   oneOf,
   text,
@@ -482,3 +483,82 @@ const onlyParts = same(
 
 // @ts-expect-error a machine without own states still knows its states
 void (onlyParts.current.state === "nope");
+
+type Screen =
+  | { readonly state: "home" }
+  | { readonly state: "shop.offer"; readonly price: number }
+  | { readonly state: "shop.pay.card"; readonly card: string }
+  | { readonly state: "shop.pay.done" };
+
+declare const screen: Screen;
+
+// The result keeps its exact strings. Each function gets the snapshots that no better key covers.
+match(screen, {
+  home: () => "/",
+  shop: (s) => {
+    s satisfies { state: "shop.offer"; price: number };
+
+    return "/shop";
+  },
+  "shop.pay": (s) => {
+    s satisfies { state: "shop.pay.done" };
+
+    return "/pay";
+  },
+  "shop.pay.card": (s) => (s.card ? "/card" : null),
+}) satisfies "/" | "/shop" | "/pay" | "/card" | null;
+
+// @ts-expect-error "shop.pay.done" is missing
+match(screen, { home: () => 1, "shop.offer": () => 1, "shop.pay.card": () => 1 });
+
+// @ts-expect-error there is no such state
+match(screen, { home: () => 1, shop: () => 1, "shop.pai": () => 1 });
+
+match(screen, {
+  home: () => "",
+  shop: () => "",
+  // @ts-expect-error another key covers the card
+  "shop.pay": (s) => s.card,
+  "shop.pay.card": () => "",
+});
+
+declare const twoInOne: { state: "a.x" | "a.y"; data: string };
+
+match(twoInOne, {
+  a: (s) => {
+    s.state satisfies "a.y";
+
+    return s.data;
+  },
+  "a.x": (s) => {
+    s.state satisfies "a.x";
+
+    return s.data;
+  },
+});
+
+declare const unknownState: { state: string };
+
+// @ts-expect-error nobody can list all strings
+match(unknownState, {});
+
+declare const openPart: { state: "home" } | { state: `item.${string}`; id: number };
+
+match(openPart, {
+  home: () => 0,
+  item: (s) => s.id,
+  "item.one": (s) => {
+    // @ts-expect-error it can also be "item.one.more"
+    s.state satisfies "item.one";
+
+    return s.id;
+  },
+});
+
+// @ts-expect-error "item.two" is possible
+match(openPart, { home: () => 0, "item.one": () => 1 });
+
+const anyCases: Record<string, () => number> = {};
+
+// @ts-expect-error nobody knows which cases these are
+match(unknownState, anyCases);
