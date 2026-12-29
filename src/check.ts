@@ -2,16 +2,21 @@
 // and the tested values. It never runs `call`: it runs `onSuccess` with every result that
 // `run.result` allows, and `onError`.
 
-import { combinations, type Data, sampled } from "./fields.ts";
+import { combinations, type Data, freeze, sampled } from "./fields.ts";
 import {
   type Definition,
+  type Last,
   type Snapshot,
+  type View,
   deadlinesIn,
   expire,
   fail,
+  handlerOf,
   initial,
   nodeOf,
   readResult,
+  receiverOf,
+  scopeOf,
   send,
   succeed,
   toError,
@@ -43,7 +48,16 @@ interface Edge {
   label: string;
   /** True if the step entered a state, so any `call` that was running is over. */
   entered: boolean;
+  /** Connected final states that the step went through. */
+  through: readonly string[];
+  /** The machine whose handler for every state made this step. */
+  wide: string | undefined;
+  /** True if the end of a `call` made this step. */
+  alone: boolean;
 }
+
+/** The last payload of each event that a rule looks at. */
+type Heard = Readonly<Record<string, Readonly<Data>>>;
 
 /** A step that enters a state in a loop, and the states where the loop leaves each deadline. */
 interface Entry {
@@ -54,6 +68,7 @@ interface Entry {
 
 interface Found {
   snap: Snapshot;
+  heard: Heard;
   /** How many steps the shortest way from the start has. `found` is in this order. */
   depth: number;
   edges: Edge[];
@@ -64,15 +79,37 @@ interface Found {
 interface Step {
   /** The handler that this step runs. */
   handler: string;
+  /** The machine, if it is a handler for every state. */
+  wide?: string;
+  /** The event of this step, if a rule looks at it. */
+  news?: { key: string; payload: Readonly<Data> };
+  alone?: true;
   label: string;
   take: () => Snapshot | undefined;
 }
 
 export function check(
-  machine: { readonly definition: Definition },
+  { definition }: { readonly definition: Definition },
   options: CheckOptions = {},
 ): CheckResult {
-  const def = machine.definition;
+  const tracked = new Set<string>();
+
+  // Each payload makes more states, so keep only those that a rule looks at. The rules show that
+  // when they run. Then start again.
+  for (;;) {
+    const result = run(definition, options, tracked);
+
+    if (result) return result;
+  }
+}
+
+/** Returns undefined if a rule looked at an event that is not in `tracked`, and adds it. */
+function run(
+  def: Definition,
+  options: CheckOptions,
+  tracked: Set<string>,
+): CheckResult | undefined {
+  const size = tracked.size;
   const maxStates = options.maxStates ?? 200_000;
 
   if (!(maxStates >= 1)) throw new RangeError(`maxStates must be 1 or more, not ${maxStates}`);
@@ -83,8 +120,9 @@ export function check(
   const ids = new Map<string, number>();
 
   /** Returns undefined if the state is new and there is no room for it. */
-  const add = (snap: Snapshot, via: Found["via"]): number | undefined => {
-    const key = JSON.stringify([snap.running, Object.entries(snap.view)]);
+  const add = (snap: Snapshot, heard: Heard, via: Found["via"]): number | undefined => {
+    const news = [...tracked].map((key) => heard[key] ?? null);
+    const key = JSON.stringify([snap.running, Object.entries(snap.view), news]);
     const known = ids.get(key);
 
     if (known !== undefined) return known;
@@ -95,30 +133,47 @@ export function check(
 
     const depth = via ? at(found, via.from).depth + 1 : 0;
 
-    return found.push({ snap, depth, edges: [], via }) - 1;
+    return found.push({ snap, heard, depth, edges: [], via }) - 1;
   };
 
   const unbroken = new Map(Object.entries(def.always ?? {}));
   const broken = new Set<string>();
 
-  let complete = true;
+  const ended = new Set<string>();
 
-  const explore = (id: number) => {
-    const { snap, edges } = at(found, id);
+  const obey = (view: View, heard: Heard, trace: () => string[]) => {
+    const last: Last = (owner, type) => {
+      const key = eventKey(owner, type);
+      tracked.add(key);
+
+      return heard[key];
+    };
 
     for (const [rule, holds] of unbroken) {
-      const reason = violation(() => holds(snap.view));
+      const reason = violation(() => holds(view, last));
 
       if (!reason) continue;
 
-      failures.push({ rule, reason, trace: pathTo(found, id), repeats: [] });
+      failures.push({ rule, reason, trace: trace(), repeats: [] });
       unbroken.delete(rule);
     }
+  };
+
+  let complete = true;
+
+  const explore = (id: number) => {
+    const { snap, heard, edges } = at(found, id);
+
+    obey(snap.view, heard, () => pathTo(found, id));
 
     // There is no room for what comes next.
     if (!complete) return;
 
-    for (const { handler, label, take } of stepsFrom(def, snap)) {
+    for (const { handler, label, take, wide, news, alone = false } of stepsFrom(
+      def,
+      snap,
+      tracked,
+    )) {
       let next: Snapshot | undefined;
 
       try {
@@ -135,10 +190,20 @@ export function check(
         continue;
       }
 
+      // Nothing changed, but the event came.
+      if (!next && news) next = { ...snap, entered: false, through: [] };
+
       if (!next) continue;
 
-      const full = `${label} → ${next.view.state}`;
-      const to = add(next, { from: id, label: full });
+      const now = news ? { ...heard, [news.key]: news.payload } : heard;
+      const through = next.through.map(({ state }) => state);
+      const full = [label, ...through, next.view.state].join(" → ");
+
+      for (const view of next.through) obey(view, now, () => [...pathTo(found, id), full]);
+
+      addAll(ended, through);
+
+      const to = add(next, forget(def, now, next, wide), { from: id, label: full });
 
       if (to === undefined) {
         complete = false;
@@ -146,18 +211,24 @@ export function check(
         return;
       }
 
-      edges.push({ to, label: full, entered: next.entered });
+      edges.push({ to, label: full, entered: next.entered, through, wide, alone });
     }
   };
 
-  add(initial(def), undefined);
+  add(initial(def), {}, undefined);
 
   // `found` grows during the loop. Without room, only the rules are checked in the rest of it.
-  for (let id = 0; id < found.length; id++) explore(id);
+  for (let id = 0; id < found.length; id++) {
+    explore(id);
+
+    if (tracked.size > size) return undefined;
+  }
 
   // Without all states, the loops would be a random part of them.
-  for (const [rule, [from, goals]] of complete ? Object.entries(def.leadsTo ?? {}) : []) {
-    const stall = findStall(def, found, from, new Set(goals));
+  for (const [rule, [from, goals, owner = ""]] of complete
+    ? Object.entries(def.leadsTo ?? {})
+    : []) {
+    const stall = findStall(def, found, from, new Set(goals), owner);
 
     if (stall) {
       const reason = `"${from}" may never reach ${goals.map((goal) => `"${goal}"`).join(" or ")}`;
@@ -172,17 +243,17 @@ export function check(
 
   if (!complete) return { status: "incomplete", states };
 
-  const reached = new Set(found.map(({ snap }) => snap.view.state));
+  const reached = new Set([...ended, ...found.map(({ snap }) => snap.view.state)]);
 
-  for (const [state, { on, run }] of Object.entries(def.states)) {
+  for (const [state, node] of Object.entries(def.states)) {
+    const { run } = node;
+
     if (!reached.has(state)) {
       notes.add(`"${state}" is never reached`);
       continue;
     }
 
-    for (const [type, handler] of Object.entries(on ?? {})) {
-      if (handler !== undefined) addAll(notes, sampled(def.events[type] ?? {}, type));
-    }
+    for (const { type, fields } of eventsIn(def, state)) addAll(notes, sampled(fields, type));
 
     if (run) {
       addAll(notes, sampled(run.result ?? {}, `${state}.result`));
@@ -195,7 +266,76 @@ export function check(
     }
   }
 
+  addAll(notes, loopsAlone(def, found));
+
   return { status: "pass", states, notes: [...notes] };
+}
+
+const eventKey = (owner: string, type: string) => JSON.stringify([owner, type]);
+
+/** A part that ends or starts again has heard nothing. */
+function forget(def: Definition, heard: Heard, next: Snapshot, wide: string | undefined): Heard {
+  const within = (owner: string, path: string) =>
+    path === "" || owner === path || owner.startsWith(`${path}.`);
+
+  const active = nodeOf(def, next.view.state).owner;
+  const ended = next.through.map(({ state }) => nodeOf(def, state).owner);
+
+  return Object.fromEntries(
+    Object.entries(heard).filter(([key]) => {
+      const [owner = ""]: string[] = JSON.parse(key);
+      const restarted = next.entered && wide !== undefined && owner !== wide && within(owner, wide);
+
+      return within(active, owner) && !restarted && !ended.some((path) => within(owner, path));
+    }),
+  );
+}
+
+/** The loops that run without an event or a deadline. If `call` is fast, nothing slows them down. */
+function loopsAlone(def: Definition, found: readonly Found[]): string[] {
+  const alone = (id: number) => at(found, id).edges.filter((edge) => edge.alone);
+  const component = components(alone, new Map([...found.keys()].map((id) => [id, undefined])));
+  const groups = new Map<number, Set<string>>();
+  const loops = new Set<string>();
+
+  for (const [id, root] of component) {
+    const { state } = at(found, id).snap.view;
+    groups.set(root, (groups.get(root) ?? new Set()).add(state));
+  }
+
+  const isLimited = (states: ReadonlySet<string>) =>
+    Object.values(def.deadlines ?? {}).some((deadline) =>
+      [...states].every((state) => deadline.states.includes(state)),
+    );
+
+  for (const [start, root] of component) {
+    const group = groups.get(root);
+
+    // A deadline over the whole loop ends it.
+    if (!group || isLimited(group)) continue;
+
+    groups.delete(root);
+
+    // The shortest way back to `start`.
+    const paths = [{ id: start, states: [at(found, start).snap.view.state] }];
+    const visited = new Set<number>();
+
+    for (const { id, states } of paths) {
+      if (id === start && states.length > 1) {
+        loops.add(`${states.join(" → ")}: can repeat forever without an event or a deadline`);
+        break;
+      }
+
+      for (const { to } of alone(id)) {
+        if (component.get(to) !== root || visited.has(to)) continue;
+
+        visited.add(to);
+        paths.push({ id: to, states: [...states, at(found, to).snap.view.state] });
+      }
+    }
+  }
+
+  return [...loops];
 }
 
 function addAll<T>(set: Set<T>, values: readonly T[]) {
@@ -215,18 +355,55 @@ function violation(holds: () => boolean): string | undefined {
   }
 }
 
-function* stepsFrom(def: Definition, snap: Snapshot): Generator<Step> {
+/** The events that something handles in this state. */
+function eventsIn(def: Definition, state: string) {
+  const types = new Set(Object.values(def.scopes).flatMap(({ events }) => Object.keys(events)));
+
+  return [...types].flatMap((type) => {
+    const found = handlerOf(def, state, type);
+
+    if (!found) return [];
+
+    return [{ ...found, type, fields: scopeOf(def, found).events[type] ?? {} }];
+  });
+}
+
+function* stepsFrom(
+  def: Definition,
+  snap: Snapshot,
+  tracked: ReadonlySet<string>,
+): Generator<Step> {
   const { state } = snap.view;
-  const { on, run } = nodeOf(def, state);
+  const node = nodeOf(def, state);
+  const { run } = node;
 
-  for (const [type, handler] of Object.entries(on ?? {})) {
-    if (handler === undefined) continue;
+  for (const { type, fields, owner, wide } of eventsIn(def, state)) {
+    const key = eventKey(owner, type);
 
-    for (const payload of combinations(def.events[type] ?? {}, type)) {
+    for (const payload of combinations(fields, type)) {
       yield {
-        handler: JSON.stringify(["on", state, type]),
+        ...(tracked.has(key) ? { news: { key, payload: freeze(payload) } } : undefined),
+        // One for all states, or the same bug would show in each of them.
+        handler: JSON.stringify(["on", wide ? `${owner}.*` : state, type]),
+        ...(wide ? { wide: owner } : undefined),
         label: type + show(payload),
         take: () => send(def, snap, type, payload),
+      };
+    }
+  }
+
+  // A rule can look at an event that nothing handles here.
+  for (const key of tracked) {
+    const [owner = "", type = ""]: string[] = JSON.parse(key);
+
+    if (receiverOf(def, state, type) !== owner || handlerOf(def, state, type)) continue;
+
+    for (const payload of combinations(scopeOf(def, { owner }).events[type] ?? {}, type)) {
+      yield {
+        handler: JSON.stringify(["on", state, type]),
+        news: { key, payload: freeze(payload) },
+        label: type + show(payload),
+        take: () => undefined,
       };
     }
   }
@@ -247,6 +424,7 @@ function* stepsFrom(def: Definition, snap: Snapshot): Generator<Step> {
 
     yield {
       handler: JSON.stringify(["onSuccess", state]),
+      alone: true,
       label: given ? `call returns ${given}` : "call succeeds",
       take: () => succeed(def, snap, readResult(def, state, result)),
     };
@@ -254,7 +432,7 @@ function* stepsFrom(def: Definition, snap: Snapshot): Generator<Step> {
 
   const handler = JSON.stringify(["onError", state]);
 
-  yield { handler, label: "call fails", take: () => fail(def, snap, "error") };
+  yield { handler, alone: true, label: "call fails", take: () => fail(def, snap, "error") };
 
   if (run.timeout !== undefined) {
     yield { handler, label: "call times out", take: () => fail(def, snap, "timeout") };
@@ -295,9 +473,21 @@ function findStall(
   found: readonly Found[],
   from: string,
   goals: ReadonlySet<string>,
+  owner: string,
 ) {
   const stateOf = (id: number) => at(found, id).snap.view.state;
   const avoids = (id: number) => !goals.has(stateOf(id));
+
+  /** A part has no say when a machine around it ends its work, so its rule stops there. */
+  const interrupts = (wide: string | undefined) =>
+    wide !== undefined && wide !== owner && (wide === "" || owner.startsWith(`${wide}.`));
+
+  /** The steps that do not reach a goal. A step can go through one: the end of a part. */
+  const open = (id: number) =>
+    at(found, id).edges.filter(
+      ({ to, through, wide }) =>
+        !interrupts(wide) && avoids(to) && !through.some((state) => goals.has(state)),
+    );
 
   /**
    * Breadth-first search that avoids the goals. Maps each state to the step that reached it, in
@@ -321,8 +511,8 @@ function findStall(
       const next: number[] = [];
 
       for (const id of level) {
-        for (const { to, label } of at(found, id).edges) {
-          if (via.has(to) || !avoids(to)) continue;
+        for (const { to, label } of open(id)) {
+          if (via.has(to)) continue;
 
           via.set(to, { from: id, label });
           next.push(to);
@@ -357,7 +547,7 @@ function findStall(
     return [...pathTo(found, start), ...labels];
   };
 
-  const component = components(found, region);
+  const component = components(open, region);
   const members = new Map<number, number[]>();
 
   for (const [id, root] of component) {
@@ -385,7 +575,7 @@ function findStall(
     if (!stops) continue;
 
     for (const from of ids) {
-      const edge = at(found, from).edges.find((e) => e.entered && component.get(e.to) === root);
+      const edge = open(from).find((e) => e.entered && component.get(e.to) === root);
 
       if (!edge) continue;
 
@@ -425,10 +615,10 @@ function findStall(
 
 /** Strongly connected components of `region` (Kosaraju), without recursion. */
 function components(
-  found: readonly Found[],
+  open: (id: number) => Edge[],
   region: ReadonlyMap<number, unknown>,
 ): Map<number, number> {
-  const inside = (id: number) => at(found, id).edges.filter(({ to }) => region.has(to));
+  const inside = (id: number) => open(id).filter(({ to }) => region.has(to));
   const order: number[] = [];
   const seen = new Set<number>();
   const back = new Map<number, number[]>();

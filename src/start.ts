@@ -8,7 +8,6 @@ import {
   type RunNode,
   type Snapshot,
   type View,
-  copy,
   deadlinesIn,
   expire,
   fail,
@@ -16,9 +15,11 @@ import {
   nodeOf,
   readEvent,
   readResult,
+  scopeOf,
   send,
   succeed,
   toError,
+  visible,
 } from "./step.ts";
 
 export interface StartOptions {
@@ -229,7 +230,11 @@ export function start(def: Definition, options: StartOptions = {}) {
 
       try {
         const raw = await limit(
-          () => run.call(copy(view), { signal: abort.signal, undo }),
+          () =>
+            run.call(visible(scopeOf(def, nodeOf(def, view.state)), view), {
+              signal: abort.signal,
+              undo,
+            }),
           run.timeout,
           `${view.state}: call`,
           { signal: abort.signal, onLate: () => (late = true) },
@@ -283,7 +288,8 @@ export function start(def: Definition, options: StartOptions = {}) {
     send(type: string, payload: Readonly<Data> = {}) {
       if (stopped) return;
 
-      const event = readEvent(def, type, payload);
+      // Not `??` later: another machine can be active when the step runs, and it checks again.
+      const event = readEvent(def, snap.view.state, type, payload) ?? payload;
       let returned = false;
       let failed: Error | undefined;
 

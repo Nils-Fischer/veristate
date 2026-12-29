@@ -151,6 +151,129 @@ sending: {
 
 `result` has one shape. If a rejected login has no token, return `""` for it.
 
+## News during a call
+
+A state that does not handle an event drops it. So if the session arrives while `call` runs, and the
+machine then waits for the session, it waits for something that already came.
+
+Store what you hear in the data. When the work ends, decide from the data:
+
+```ts
+import { machine, oneOf } from "veristate";
+
+type Session = "unknown" | "missing" | "active";
+
+const known = { session: oneOf("unknown", "missing", "active") };
+
+const remember = (data: { session: Session }, event: { session: Session }) => {
+  data.session = event.session;
+};
+
+export const auth = machine({
+  events: { SESSION: known, RETRY: {} },
+  data: known, // every state has it
+  on: { SESSION: remember }, // every state without its own handler uses it
+  initial: { state: "waiting", session: "unknown" },
+  states: {
+    // Only waits: store the news and act on it.
+    waiting: {
+      data: {},
+      on: {
+        SESSION: (data, event, to) => {
+          remember(data, event);
+          if (data.session === "active") return to.open();
+          if (data.session === "missing") return to.signingIn();
+        },
+      },
+    },
+    // Works: only store the news.
+    signingIn: {
+      data: {},
+      run: {
+        timeout: 10_000,
+        call: () => signIn(),
+        // The work is done: what do we know by now?
+        onSuccess: (data, _, to) => {
+          if (data.session === "active") return to.open();
+          data.session = "unknown"; // "missing" is from before the sign-in
+          return to.waiting();
+        },
+        onError: "failed",
+      },
+    },
+    failed: { data: {}, on: { RETRY: "signingIn" } },
+    open: { data: {} },
+  },
+  always: {
+    neverWaitsForWhatCame: (s, last) => s.state !== "waiting" || last.SESSION?.session !== "active",
+  },
+});
+```
+
+- **A state that only waits acts on the news. A state that works stores it**, and looks at it in
+  `onSuccess`, and in `onError` if it matters there. Act during a call only if you want to stop that
+  call: leaving the state aborts it.
+- **Forget what the work makes old.** Without the reset to `"unknown"`, a "missing" from before the
+  sign-in would count after it.
+- **Send every change once, from any state.** The sender does not need to know what the machine is
+  doing. A sender that waits for the right state, such as a React effect with a list of states, is a
+  sign that the machine forgets something.
+- **State the rule with `last`**, as `neverWaitsForWhatCame` does. It has the last payload of each
+  event that was sent, also if the machine dropped it. A rule about `s.session` cannot find news that
+  the machine never stored.
+
+Each stored field, and each event that a rule reads from `last`, gives the checker more states. Store
+the few values you decide on, not whole objects.
+
+## Machines in a machine
+
+A machine can use other machines as parts. Define a part first. It knows nothing about the machine
+around it:
+
+```ts
+const onboarding = machine({
+  events: { NEXT: {} },
+  initial: { state: "intro" },
+  states: { intro: { data: {}, on: { NEXT: "done" } }, done: { data: {} } },
+});
+
+const app = machine({
+  machines: { onboarding, home },
+  connect: {
+    "onboarding.done": "home", // starts `home`
+    "home.signedOut": (data, to) => to.onboarding.intro(),
+    "home.closed": null, // stay there
+  },
+  data: { user: nullable(text()) },
+  events: { SESSION: { user: nullable(text()) } },
+  on: {
+    SESSION: (data, { user }, to) => {
+      data.user = user;
+      if (!user) return to.onboarding();
+    },
+  },
+  initial: { state: "onboarding", user: null },
+  states: {},
+});
+```
+
+It is one machine: one state at a time, one `send`, one check. The states of a part have names such
+as `onboarding.intro`.
+
+- `connect` says where each final state of a part leads. If you leave one out, `machine()` throws.
+  The step into the final state and the step out of it are one, so nobody sees that state.
+- `to.home()` starts the part. `to.home.settings()` enters one of its states.
+- `data` holds fields that every state has, also those of the parts. A part does not get them. Other
+  data does not carry over between a machine and its parts: pass it, as in `to.home.main({ id })`.
+- `on` handles an event in every state. An event goes to the innermost active machine that declares
+  it, and there to the handler of the state first. If that machine does not handle it, it is
+  dropped: the machines around it do not get it.
+- The rules of a part hold in each machine that uses it. If a machine around it ends its work with an
+  `on` handler, its `leadsTo` rules stop there.
+- The same machine can be used twice, under two names.
+
+`examples/apps/router.ts` is a whole app from parts.
+
 ## Deadlines
 
 `timeout` limits one `call`. A deadline limits the time in one or more states:
@@ -207,7 +330,8 @@ failure for each broken rule, with the shortest steps to it. A handler that thro
 "no errors". Fix that one first: the checker cannot go on from that step, so it can miss what comes
 after it.
 
-- `always`: the rule is true in each state.
+- `always`: the rule is true in each state. Its second argument, `last`, has the last payload of each
+  event of this machine, such as `last.PAY?.amount`. A part starts without one each time.
 - `leadsTo: { name: ["from", ["goal"]] }`: the machine cannot rest or loop forever between `from`
   and a goal. Events may never come, and may also come forever.
   `from` cannot be a goal.
@@ -218,6 +342,8 @@ PASS does not cover:
 - **The code inside `call`.** The checker never runs it. It tries every result that `result` allows.
   Test `call` in the usual way.
 - **A `call` or cleanup that never ends**, if there is no `timeout` or deadline. The output says so.
+- **A loop of calls that no event or deadline slows down**, such as sign in, refetch, sign in. The
+  output shows it as a note, because a machine that waits inside `call` may want it.
 - **A listener that answers every change with a new event.** It can keep `call` from starting.
 
 Exit codes: 0 all pass, 1 a rule fails, 2 the check could not finish.

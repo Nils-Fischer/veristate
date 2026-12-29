@@ -450,3 +450,82 @@ test("reports unreachable states, and stops at the state limit", () => {
   expect(check(big)).toMatchObject({ status: "pass", notes: ['"lost" is never reached'] });
   expect(check(big, { maxStates: 10 }).status).toBe("incomplete");
 });
+
+/** Waits for a session, and signs in if there is none. The reports also come while it works. */
+const auth = ({ remembers = true, forgets = true }) => {
+  const known = { session: oneOf("unknown", "missing", "active") };
+
+  return machine({
+    events: { SESSION: known },
+    data: known,
+    on: {
+      SESSION: (data, { session }) => {
+        if (remembers) data.session = session;
+      },
+    },
+    initial: { state: "waiting", session: "unknown" },
+    states: {
+      waiting: {
+        data: {},
+        on: {
+          SESSION: (data, { session }, to) => {
+            data.session = session;
+
+            return session === "active"
+              ? to.open()
+              : session === "missing"
+                ? to.signingIn()
+                : undefined;
+          },
+        },
+      },
+      signingIn: {
+        data: {},
+        run: {
+          timeout: 1_000,
+          call: async () => {},
+          onSuccess: (data, _, to) => {
+            if (forgets && data.session === "missing") data.session = "unknown";
+
+            return data.session === "active"
+              ? to.open()
+              : data.session === "missing"
+                ? to.signingIn()
+                : to.waiting();
+          },
+          onError: "failed",
+        },
+      },
+      failed: { data: {} },
+      open: { data: {} },
+    },
+    always: {
+      neverWaitsForWhatCame: (s, last) =>
+        s.state !== "waiting" || last.SESSION?.session !== "active",
+    },
+  });
+};
+
+test("finds news that the machine did not store", () => {
+  expect(check(auth({}))).toMatchObject({ status: "pass", notes: [] });
+  expect(check(auth({ remembers: false }))).toMatchObject({
+    status: "fail",
+    failures: [
+      {
+        rule: "neverWaitsForWhatCame",
+        trace: [
+          'SESSION(session: "missing") → signingIn',
+          'SESSION(session: "active") → signingIn',
+          "call succeeds → waiting",
+        ],
+      },
+    ],
+  });
+});
+
+test("notes a loop that no event or deadline slows down", () => {
+  expect(check(auth({ forgets: false }))).toMatchObject({
+    status: "pass",
+    notes: ["signingIn → signingIn: can repeat forever without an event or a deadline"],
+  });
+});

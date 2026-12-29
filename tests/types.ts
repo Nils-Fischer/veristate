@@ -356,3 +356,129 @@ machine({
   // @ts-expect-error unknown state
   deadlines: { start: { states: ["a", "nope"], ms: 1, onTimeout: "c" } },
 });
+
+const item = machine({
+  events: { RENAME: { name: text() }, GO: {} },
+  initial: { state: "view", n: 0 },
+  states: { view: { data: { n } }, edit: { data: { name: text() } } },
+});
+
+const router = machine({
+  machines: { item },
+  connect: {
+    "item.view": (data, to) => to.a({ n: data.n }),
+    "item.edit": (data, to) => {
+      data.name satisfies string;
+
+      // @ts-expect-error `a` needs `n`
+      return to.a();
+    },
+    // @ts-expect-error unknown state
+    "item.nope": "b",
+  },
+  events: { GO: { n } },
+  initial: { state: "a", n: 0 },
+  states: {
+    a: {
+      data: { n },
+      on: {
+        GO: (a, _, to) => {
+          void to.item();
+          void to.item.edit({ name: "x" });
+          // @ts-expect-error data does not carry over to another machine
+          void to.item.view();
+          // @ts-expect-error unknown state
+          void to.item.nope();
+          // @ts-expect-error unknown machine
+          void to.other();
+
+          return a.n ? to.item.view({ n: 1 }) : to.a();
+        },
+      },
+    },
+    b: { data: {}, on: { GO: "item" } },
+  },
+  always: {
+    fine: (s) => s.state !== "item.edit" || s.name !== "",
+    heard: (_, last) => {
+      last.GO?.n satisfies number | undefined;
+
+      // @ts-expect-error an event of a part
+      return last.RENAME === undefined;
+    },
+  },
+  // @ts-expect-error unknown state
+  leadsTo: { ends: ["a", ["item.nope"]] },
+}).start();
+
+router.send("RENAME", { name: "x" });
+
+// Both machines have it, with their own payload.
+router.send("GO", { n: 1 });
+
+router.send("GO");
+
+// @ts-expect-error unknown event
+router.send("NOPE");
+
+if (router.current.state === "item.edit") router.current.name satisfies string;
+
+// @ts-expect-error a state of a part needs its full name
+void (router.current.state === "edit");
+
+const shared = machine({
+  machines: { item },
+  connect: { "item.view": "a", "item.edit": null },
+  data: { user: text() },
+  events: { SET: { user: text() } },
+  on: {
+    SET: (data, { user }, to) => {
+      data.user = user;
+      // @ts-expect-error only the data of the whole machine
+      void data.n;
+      // @ts-expect-error `b` needs `n`
+      void to.b();
+
+      return to.a();
+    },
+  },
+  initial: { state: "item", user: "x" },
+  states: {
+    a: {
+      data: {},
+      on: {
+        SET: (a, _, to) => {
+          a.user satisfies string;
+
+          return to.b({ n: 1 });
+        },
+      },
+    },
+    b: { data: { n } },
+  },
+}).start();
+
+shared.current.user satisfies string;
+
+machine({
+  events: {},
+  data: { user: text() },
+  // @ts-expect-error `user` is missing
+  initial: { state: "a" },
+  states: { a: { data: {} } },
+});
+
+const same = <T>(value: T) => value;
+
+const onlyParts = same(
+  machine({
+    machines: { item },
+    connect: { "item.view": null, "item.edit": null },
+    events: {},
+    initial: { state: "item" },
+    states: {},
+  }),
+).start();
+
+// @ts-expect-error a machine without own states still knows its states
+void (onlyParts.current.state === "nope");
